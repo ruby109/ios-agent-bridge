@@ -1,0 +1,19 @@
+screen: UIHostingController<HomeView> (Home)
+scroll_0 scroll
+BackButton button "Login"
+hdr_0 header "Home"
+txt_0 text "Welcome, t@e.com"
+switch_0 switch "Notifications" ="on"
+input_0 textField "Search items"
+btn_0 button "Show alert"
+hdr_1 header "Items"
+btn_1 button "Item 1"
+btn_2 button "Item 2"
+btn_3 button "Item 3"
+btn_4 button "Item 4"
+btn_5 button "Item 5"
+btn_6 button "Item 6"
+btn_7 button "Item 7"
+btn_8 button "Item 8"
+btn_9 button "Item 9"
+exposed: {"session":{"email":"t@e.com","loginCount":1}}

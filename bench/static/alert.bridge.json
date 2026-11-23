@@ -1,0 +1,1 @@
+{"exposed":{"session":{"email":"t@e.com","loginCount":1}},"nodes":[{"id":"txt_0","label":"Hello from SwiftUI","type":"text"},{"actions":["tap"],"id":"btn_0","isEnabled":true,"label":"OK","type":"button"}],"screen":"PlatformAlertController (Hello from SwiftUI)"}

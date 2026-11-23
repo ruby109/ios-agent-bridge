@@ -1,0 +1,4 @@
+screen: PlatformAlertController (Hello from SwiftUI)
+txt_0 text "Hello from SwiftUI"
+btn_0 button "OK"
+exposed: {"session":{"email":"t@e.com","loginCount":1}}

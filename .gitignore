@@ -1,0 +1,11 @@
+DemoApp/build/
+DemoApp/DemoApp.xcodeproj/
+tools/ios-bridge-mcp/node_modules/
+tools/ios-bridge-mcp/dist/
+.build/
+.swiftpm/
+# raw claude -p transcripts contain local paths, hook output and plugin lists; summary.json is committed instead
+bench/results/
+bench/mcp.json
+bench/mcp-v1.json
+bench/static/*.ov

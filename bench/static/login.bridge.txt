@@ -1,0 +1,10 @@
+screen: LoginViewController (Login)
+btn_0 button "Settings"
+hdr_0 header "Login"
+email_input textField "Email"
+password_input textField "Password"
+txt_0 text "Remember me"
+switch_0 switch "Remember me" ="off"
+login_btn button "登录"
+btn_1 button "Forgot password?"
+exposed: {"session":{"email":"","loginCount":0}}

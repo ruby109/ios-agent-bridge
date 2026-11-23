@@ -1,0 +1,24 @@
+{
+  "name": "ios-bridge-mcp",
+  "version": "0.1.0",
+  "description": "MCP server exposing the iOS Simulator AgentBridge (snapshot / query / act)",
+  "type": "module",
+  "bin": {
+    "ios-bridge-mcp": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "typescript": "^7.0.2"
+  }
+}

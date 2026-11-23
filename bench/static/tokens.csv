@@ -1,0 +1,23 @@
+file,bytes,tokens
+alert.bridge.json,261,134
+alert.bridge.txt,159,82
+alert.simuse-noraw.json,1956,1029
+alert.simuse.json,6228,3000
+alert.simuse.txt,459,260
+home_swiftui.bridge.json,1488,733
+home_swiftui.bridge.txt,509,271
+home_swiftui.simuse-noraw.json,5428,2844
+home_swiftui.simuse.json,15540,7520
+home_swiftui.simuse.txt,1130,654
+login.bridge.json,795,362
+login.bridge.txt,316,137
+login.simuse-noraw.json,3641,1876
+login.simuse.json,10267,4942
+login.simuse.txt,1077,520
+settings_table.bridge.json,1278,637
+settings_table.bridge.txt,495,273
+settings_table.simuse-noraw.json,5542,2896
+settings_table.simuse.json,16487,7964
+settings_table.simuse.txt,1185,676
+overhead.mcp-tools.json.ov,2284,857
+overhead.simuse-skill.md (sim-use 0.16.1 SKILL.md, not committed),16820,6320

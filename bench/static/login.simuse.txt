@@ -1,0 +1,22 @@
+================ PROCESS DISAPPEARED ================
+dev.agentbridge.demo (pid 55480) crashed and relaunched under a new process since the previous command.
+Likely crash or termination, not a backgrounding. Verify before trusting subsequent actions.
+=====================================================
+App: DemoApp  402x874
+
+[Top  y<120]
+  @1  StaticText  "00:46"  (50,22 49x20)
+  @2  GenericElement  "灵动岛，空"  (138,14 125x37)
+  @3  GenericElement  "蜂窝网络"  (288,26 19x13)
+  @4  GenericElement  "SSID, 3（共3格Wi-Fi信号）"  #3（共3格Wi-Fi信号）  (315,26 17x12)
+  @5  GenericElement  "电池电量100%"  (339,26 28x13)
+  @6  Heading  "Login"  (179,74 44x21)
+  @7  Button  "Settings"  (293,66 89x36)
+
+[Content  y=120..754]
+  @8 #1  TextField  "Email"  #email_input  (24,156 354x34)
+  @9 #2  TextField  "Password"  #password_input  (24,206 354x34)
+  @10 #3  StaticText  "Remember me"  (24,256 293x28)
+  @11  CheckBox  "0"  (317,256 63x28)
+  @12 #4  Button  "登录"  #login_btn  (24,300 354x30)
+  @13 #5  Button  "Forgot password?"  (24,362 354x30)

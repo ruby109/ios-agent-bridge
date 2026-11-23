@@ -1,0 +1,19 @@
+screen: SettingsViewController (Settings)
+scroll_0 scroll
+BackButton button "Login"
+hdr_0 header "Settings"
+cell_0 cell "Option 1"
+cell_1 cell "Option 2"
+cell_2 cell "Option 3"
+cell_3 cell "Option 4"
+cell_4 cell "Option 5"
+cell_5 cell "Option 6"
+cell_6 cell "Option 7"
+cell_7 cell "Option 8"
+cell_8 cell "Option 9"
+cell_9 cell "Option 10"
+cell_10 cell "Option 11"
+cell_11 cell "Option 12"
+cell_12 cell "Option 13"
+cell_13 cell "Option 14"
+exposed: {"session":{"email":"t@e.com","loginCount":1}}

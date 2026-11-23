@@ -1,0 +1,28 @@
+App: DemoApp  402x874
+
+[Top  y<120]
+  @1  StaticText  "00:46"  (50,22 49x20)
+  @2  GenericElement  "灵动岛，空"  (138,14 125x37)
+  @3  GenericElement  "蜂窝网络"  (288,26 19x13)
+  @4  GenericElement  "SSID, 3（共3格Wi-Fi信号）"  #3（共3格Wi-Fi信号）  (315,26 17x12)
+  @5  GenericElement  "电池电量100%"  (339,26 28x13)
+  @6  Button  "Login"  #BackButton  (16,62 44x44)
+  @7  Heading  "Settings"  (168,74 67x21)
+
+[Content  y=120..754]
+  @8 #1  StaticText  "Option 1"  (16,151 370x53)
+  @9 #2  StaticText  "Option 2"  (16,204 370x53)
+  @10 #3  StaticText  "Option 3"  (16,257 370x53)
+  @11 #4  StaticText  "Option 4"  (16,310 370x53)
+  @12 #5  StaticText  "Option 5"  (16,363 370x53)
+  @13 #6  StaticText  "Option 6"  (16,416 370x53)
+  @14 #7  StaticText  "Option 7"  (16,469 370x53)
+  @15 #8  StaticText  "Option 8"  (16,522 370x53)
+  @16 #9  StaticText  "Option 9"  (16,575 370x53)
+  @17 #10  StaticText  "Option 10"  (16,628 370x53)
+  @18 #11  StaticText  "Option 11"  (16,681 370x53)
+
+[Bottom  y>=754]
+  @19 #12  StaticText  "Option 12"  (16,734 370x53)
+  @20 #13  StaticText  "Option 13"  (16,787 370x53)
+  @21 #14  StaticText  "Option 14"  (16,840 370x53)

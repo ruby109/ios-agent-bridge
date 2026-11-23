@@ -1,0 +1,23 @@
+name: DemoApp
+options:
+  bundleIdPrefix: dev.agentbridge
+  deploymentTarget:
+    iOS: "16.0"
+packages:
+  AgentBridge:
+    path: ../Packages/AgentBridge
+targets:
+  DemoApp:
+    type: application
+    platform: iOS
+    sources: [DemoApp]
+    dependencies:
+      - package: AgentBridge
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.agentbridge.demo
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.0"
+        CODE_SIGNING_ALLOWED: NO
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
