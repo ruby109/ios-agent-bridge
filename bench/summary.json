@@ -56,6 +56,34 @@
   "answer": "Selected: Item 12; enabled: Option 3, Option 30"
  },
  {
+  "run": "bridge-p12-1",
+  "turns": 11,
+  "tool_calls": 10,
+  "images": 0,
+  "tool_result_chars": 5308,
+  "input_total": 100349,
+  "cache_write": 12073,
+  "uncached": 20,
+  "output": 925,
+  "cost": 0.0664,
+  "secs": 24,
+  "answer": "Selected: Item 12 — enabled: Option 3, Option 30"
+ },
+ {
+  "run": "bridge-p12-2",
+  "turns": 12,
+  "tool_calls": 11,
+  "images": 0,
+  "tool_result_chars": 5356,
+  "input_total": 90882,
+  "cache_write": 10049,
+  "uncached": 18,
+  "output": 1023,
+  "cost": 0.0585,
+  "secs": 22,
+  "answer": "Selected: Item 12; enabled: Option 3, Option 30"
+ },
+ {
   "run": "bridgev1-1",
   "turns": 14,
   "tool_calls": 13,
