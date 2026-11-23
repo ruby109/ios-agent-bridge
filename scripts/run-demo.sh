@@ -1,8 +1,8 @@
 #!/bin/zsh
-# Build + (re)launch the demo app on a simulator. Usage: ./scripts.sh [udid]
+# Build + (re)launch the demo app on a simulator. Usage: scripts/run-demo.sh [udid]
 set -e
 UDID=${1:-${SIM_UDID:-EFE940B6-418F-47F8-8F82-3A2C5F338E7F}}
-cd "$(dirname "$0")/DemoApp"
+cd "$(dirname "$0")/../DemoApp"
 [ -d DemoApp.xcodeproj ] || xcodegen generate
 xcodebuild -project DemoApp.xcodeproj -scheme DemoApp -configuration Debug -destination "id=$UDID" \
   -derivedDataPath build build -quiet

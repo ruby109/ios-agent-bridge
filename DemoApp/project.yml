@@ -7,8 +7,10 @@ packages:
   AgentBridge:
     path: ../Packages/AgentBridge
 targets:
+  # Integrates AgentBridge as a Swift package (approach A).
   DemoApp:
     type: application
+    scheme: {}
     platform: iOS
     sources: [DemoApp]
     dependencies:
@@ -21,3 +23,19 @@ targets:
         CODE_SIGNING_ALLOWED: NO
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+  # Same app with no AgentBridge dependency at all; used to verify dylib injection (approach B).
+  DemoAppPlain:
+    type: application
+    platform: iOS
+    sources: [DemoApp]
+    scheme: {}
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.agentbridge.demo.plain
+        PRODUCT_NAME: DemoAppPlain
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.0"
+        CODE_SIGNING_ALLOWED: NO
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) NO_AGENT_BRIDGE"

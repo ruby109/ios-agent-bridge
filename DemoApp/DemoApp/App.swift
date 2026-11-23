@@ -1,6 +1,6 @@
 import UIKit
 import SwiftUI
-#if DEBUG
+#if DEBUG && !NO_AGENT_BRIDGE
 import AgentBridge
 #endif
 
@@ -8,7 +8,7 @@ import AgentBridge
 final class AppDelegate: UIResponder, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-        #if DEBUG
+        #if DEBUG && !NO_AGENT_BRIDGE
         AgentBridge.shared.start(port: 8765)
         AgentBridge.shared.expose("session", Session.shared)
         #endif
@@ -41,7 +41,7 @@ final class Session: ObservableObject {
     @Published var loginCount = 0
 }
 
-#if DEBUG
+#if DEBUG && !NO_AGENT_BRIDGE
 extension Session: AgentExposable {
     func agentSnapshot() -> [String: Any] { ["email": email, "loginCount": loginCount] }
     func agentAct(_ action: String, payload: [String: Any]?) async throws {

@@ -9,3 +9,4 @@ bench/results/
 bench/mcp.json
 bench/mcp-v1.json
 bench/static/*.ov
+build/

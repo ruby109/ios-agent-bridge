@@ -12,7 +12,7 @@ Agent ──MCP stdio──▶ tools/ios-bridge-mcp ──HTTP──▶ 127.0.0.
 | `tools/ios-bridge-mcp/` | MCP server (`ios_snapshot`, `ios_query`, `ios_act`) |
 | `DemoApp/` | Test app: UIKit login → SwiftUI List home (+ alert) → UIKit table settings (xcodegen) |
 | `bench/` | Token/capability benchmark against sim-use and screenshots |
-| `scripts.sh` | Build, install and launch DemoApp on a simulator, then wait for the bridge |
+| `scripts/run-demo.sh` | Build, install and launch DemoApp on a simulator, then wait for the bridge |
 
 ## Use
 
@@ -26,7 +26,7 @@ AgentBridge.shared.expose("cart", cartStore)   // optional white-box state (Agen
 ```
 
 ```bash
-./scripts.sh                                   # build + launch the demo app
+scripts/run-demo.sh                                   # build + launch the demo app
 curl localhost:8765/snapshot
 curl -X POST localhost:8765/query -d '{"labelContains":"登录"}'
 curl -X POST localhost:8765/act   -d '{"targetId":"login_btn","action":"tap"}'
