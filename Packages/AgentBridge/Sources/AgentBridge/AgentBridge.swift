@@ -6,13 +6,23 @@ import UIKit
 public final class AgentBridge {
     public static let shared = AgentBridge()
 
+    /// Decides whether each agent step may run. Default: run ordinary steps, ask the person at the
+    /// Simulator for steps marked `agentConfirm` (or destructive). `nil`: confirm-steps always fail.
+    public var allow: AgentAllowHandler? = AgentBridge.askPerson
+    /// How long a step may wait in `allow` (e.g. for the person) before it counts as refused.
+    public var allowTimeout: TimeInterval = 300
+
     private var server: BridgeServer?
     private let inspector = ViewTreeInspector()
+    let events = EventHub()
     private var exposed: [String: AgentExposable] = [:]
+    private var actQueue: Task<Void, Never>?
 
     private init() {}
 
-    public func start(port: UInt16 = 8765) {
+    /// - Parameter hooks: install UIApplication sendEvent/sendAction hooks so person interactions
+    ///   show up in `/events`. Disable if they clash with other swizzling in your app.
+    public func start(port: UInt16 = 8765, hooks: Bool = true) {
         guard server == nil else { return }
         Self.enableAccessibilityRuntime()
         let server = BridgeServer { method, path, body in
@@ -20,6 +30,7 @@ public final class AgentBridge {
         }
         do { try server.start(port: port); self.server = server }
         catch { print("[AgentBridge] failed to start: \(error)") }
+        if hooks { events.attach(inspector) }
     }
 
     /// SwiftUI (and UIKit's AX bundles) only materialise the accessibility tree when an
@@ -37,6 +48,10 @@ public final class AgentBridge {
     public func expose(_ name: String, _ object: AgentExposable) { exposed[name] = object }
     public func unexpose(_ name: String) { exposed[name] = nil }
 
+    /// Settled changes from the person and the agent. Returns an unsubscribe function.
+    @discardableResult
+    public func subscribe(_ handler: @escaping ([String: Any]) -> Void) -> () -> Void { events.subscribe(handler) }
+
     func exposedSnapshots() -> [String: Any] { exposed.mapValues { $0.agentSnapshot() } }
 
     // MARK: - Routing
@@ -44,21 +59,32 @@ public final class AgentBridge {
     private func handle(method: String, path rawPath: String, body: Data) async -> (status: Int, json: Any) {
         let comps = URLComponents(string: rawPath)
         let path = comps?.path ?? rawPath
-        let debug = comps?.queryItems?.contains { $0.name == "debug" && $0.value != "0" } ?? false
+        func flag(_ name: String) -> Bool { comps?.queryItems?.contains { $0.name == name && $0.value != "0" } ?? false }
+        func param(_ name: String) -> String? { comps?.queryItems?.first { $0.name == name }?.value }
         let json = (try? JSONSerialization.jsonObject(with: body.isEmpty ? Data("{}".utf8) : body)) as? [String: Any]
+        let options = ViewTreeInspector.Options(debug: flag("debug"), sources: flag("sources") || json?["sources"] as? Bool == true)
+
         switch (method, path) {
         case ("GET", "/snapshot"), ("POST", "/snapshot"):
-            return (200, inspector.snapshot(debug: debug))
+            return (200, inspector.snapshot(options))
 
         case ("POST", "/query"), ("GET", "/query"):
             guard let q = json else { return (400, ["error": "body must be a JSON object"]) }
-            return (200, ["nodes": query(q)])
+            let r = inspector.query(id: q["id"] as? String, type: q["type"] as? String,
+                                    labelContains: q["labelContains"] as? String, within: q["within"] as? String,
+                                    includeOffPage: q["offPage"] as? Bool ?? false)
+            return (r["error"] == nil ? 200 : 400, r)
 
         case ("POST", "/act"):
             guard let req = json, let targetId = req["targetId"] as? String, let action = req["action"] as? String else {
                 return (400, ["ok": false, "error": "targetId and action are required"])
             }
-            return (200, await act(targetId: targetId, action: action, value: req["value"]))
+            return (200, await enqueueAct(targetId: targetId, action: action, value: req["value"]))
+
+        case ("GET", "/events"):
+            let since = Int(param("since") ?? "") ?? 0
+            let wait = TimeInterval(param("wait") ?? "") ?? 0
+            return (200, await events.events(since: since, wait: wait))
 
         case ("GET", "/health"):
             return (200, ["ok": true])
@@ -68,42 +94,73 @@ public final class AgentBridge {
         }
     }
 
-    private func query(_ q: [String: Any]) -> [[String: Any]] {
-        let nodes = inspector.snapshot()["nodes"] as? [[String: Any]] ?? []
-        let id = q["id"] as? String
-        let type = q["type"] as? String
-        let needle = (q["labelContains"] as? String)?.lowercased()
-        return nodes.filter { n in
-            if let id, n["id"] as? String != id { return false }
-            if let type, n["type"] as? String != type { return false }
-            if let needle, !needle.isEmpty {
-                let hay = "\(n["label"] as? String ?? "") \(n["value"] as? String ?? "")".lowercased()
-                if !hay.contains(needle) { return false }
-            }
-            return true
+    // MARK: - Act
+
+    /// /act calls run strictly one after another (a step may be waiting for a person).
+    private func enqueueAct(targetId: String, action: String, value: Any?) async -> [String: Any] {
+        let previous = actQueue
+        let task = Task { () -> [String: Any] in
+            await previous?.value
+            return await act(targetId: targetId, action: action, value: value)
         }
+        actQueue = Task { _ = await task.value }
+        return await task.value
     }
 
     private func act(targetId: String, action: String, value: Any?) async -> [String: Any] {
+        // Anything the person did before this call is theirs, not the agent's.
+        events.observe(source: "person")
+        events.agentActing = true
+        defer { events.agentActing = false }
+
         var error: String?
         if let exposedObj = exposed[targetId] {
             do { try await exposedObj.agentAct(action, payload: value as? [String: Any] ?? (value.map { ["value": $0] })) }
-            catch { return ["ok": false, "error": "\(error)", "snapshot": inspector.snapshot()] }
-        } else {
-            // Ids are reassigned on every snapshot; refresh once if the id is unknown or stale.
-            var target = inspector.object(for: targetId)
-            if target == nil { _ = inspector.snapshot(); target = inspector.object(for: targetId) }
-            guard let target else {
-                return ["ok": false, "error": "no node with id '\(targetId)'. Call snapshot to get fresh ids.",
-                        "snapshot": inspector.snapshot()]
-            }
-            do { try ActionExecutor.perform(action, on: target, value: value) }
             catch let e { error = "\(e)" }
+        } else {
+            switch resolve(targetId, action: action, value: value) {
+            case .failure(let message):
+                return ["ok": false, "error": message, "snapshot": inspector.snapshot()]
+            case .success(let (target, step)):
+                if let refusal = await PermissionGate.check(step, allow: allow, timeout: allowTimeout) {
+                    return ["ok": false, "error": refusal, "snapshot": inspector.snapshot()]
+                }
+                do { try ActionExecutor.perform(action, on: target, value: value) }
+                catch let e { error = "\(e)" }
+            }
         }
         await ActionExecutor.settle()
+        events.observe(source: "agent")
         var out: [String: Any] = ["ok": error == nil, "snapshot": inspector.snapshot()]
         out["error"] = error ?? NSNull()
         return out
+    }
+
+    private enum Resolution { case success((NSObject, AgentStep)), failure(String) }
+
+    private func resolve(_ ref: String, action: String, value: Any?) -> Resolution {
+        // Refs are stable, but the object table is only as fresh as the last walk.
+        inspector.collect()
+        guard let target = inspector.object(for: ref), let node = inspector.lastNodes[ref] else {
+            if let gone = inspector.offPage[ref] {
+                let label = gone.node["label"] as? String ?? ""
+                return .failure("\(ref) “\(label)” is no longer on screen (last seen on \(gone.screen)). "
+                                + "Navigate back or scroll to it, or take a new snapshot.")
+            }
+            return .failure("no node with id '\(ref)'. Take a snapshot for current ids.")
+        }
+        if let v = target as? UIView, ConfirmPrompt.isPromptView(v) { return .failure("no node with id '\(ref)'.") }
+        let type = node["type"] as? String ?? "node"
+        let label = node["label"] as? String ?? ""
+        let actions = node["actions"] as? [String] ?? []
+        if !actions.contains(action) {
+            let takes = actions.isEmpty ? "it takes no actions" : "it takes: \(actions.joined(separator: ", "))"
+            return .failure("\(type) \(ref) “\(label)” has no action '\(action)'; \(takes).")
+        }
+        if node["isEnabled"] as? Bool == false { return .failure("\(type) \(ref) “\(label)” is disabled.") }
+        let shownValue: String? = value.flatMap { $0 is NSNull ? nil : "\($0)" }
+        return .success((target, AgentStep(ref: ref, type: type, label: label, action: action, value: shownValue,
+                                           confirm: node["confirm"] as? String)))
     }
 }
 #endif

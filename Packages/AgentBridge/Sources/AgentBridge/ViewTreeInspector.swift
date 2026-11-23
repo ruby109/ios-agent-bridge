@@ -2,39 +2,76 @@
 import UIKit
 
 /// Walks the visible window hierarchy and produces a flat list of semantic nodes.
-/// Every node id maps back to a live object (UIView or accessibility element) for /act.
+///
+/// Refs are stable: a node keeps its ref across snapshots while it stays recognisable
+/// (same accessibilityIdentifier, or same type + label + position among equals).
+/// Nodes that disappear are remembered (up to 50) so acting on them gives a useful error.
 @MainActor
 final class ViewTreeInspector {
-    /// id -> UIView, weak so we never keep dismissed screens alive.
-    private(set) var viewTable = NSMapTable<NSString, UIView>.strongToWeakObjects()
-    /// id -> SwiftUI / custom accessibility element. These proxies are often only
-    /// retained by the AX system, so we hold them strongly until the next snapshot.
-    private(set) var axTable: [String: NSObject] = [:]
+    static let maxNodes = 100
 
+    struct OffPage { let node: [String: Any]; let screen: String }
+    struct Options { var debug = false; var sources = false }
+
+    // Live ref -> object table, rebuilt every snapshot. Views weakly; SwiftUI AX proxies strongly,
+    // because often only the AX system retains them.
+    private var viewTable = NSMapTable<NSString, UIView>.strongToWeakObjects()
+    private var axTable: [String: NSObject] = [:]
+    private(set) var lastNodes: [String: [String: Any]] = [:]
+    private(set) var lastOrder: [String] = []
+    private(set) var lastScreen = ""
+    private(set) var offPage: [String: OffPage] = [:]
+    private var offPageOrder: [String] = []
+
+    // Persistent ref registry.
+    private var refByKey: [String: String] = [:]
+    private var keyOrder: [String] = []
     private var counters: [String: Int] = [:]
+
+    // Per-walk state.
+    private struct Raw {
+        let obj: NSObject
+        var type: String
+        var label: String
+        var value: String?
+        var enabled: Bool?
+        var actions: [String]
+        let frame: CGRect
+        var extra: [String: Any] = [:]
+        var prefix: String?
+    }
+    private var raws: [Raw] = []
     private var visited = Set<ObjectIdentifier>()
-    private var nodes: [[String: Any]] = []
-    private var screenBounds: CGRect = .zero
-    /// >0 while walking inside a cell whose texts were already folded into the cell label.
-    private var suppressLabels = 0
-
-    func object(for id: String) -> NSObject? { viewTable.object(forKey: id as NSString) ?? axTable[id] }
-
-    /// Frames of nodes that came from the accessibility tree; used to drop the UIKit
-    /// platform views SwiftUI renders underneath (e.g. the UISwitch behind a Toggle).
-    private var axFrames: [(type: String, frame: CGRect)] = []
-    private var debug = false
     private var leaves = Set<ObjectIdentifier>()
+    private var axFrames: [(type: String, frame: CGRect)] = []
+    private var screenBounds: CGRect = .zero
+    private var suppressLabels = 0           // >0 inside a cell whose texts were folded into the cell node
+    private var confirmStack: [String] = []  // agentConfirm inherited from ancestor views
+    private var options = Options()
 
-    func snapshot(debug: Bool = false) -> [String: Any] {
-        self.debug = debug
-        axFrames = []
-        leaves = []
-        viewTable = .strongToWeakObjects()
-        axTable = [:]
-        counters = [:]
-        visited = []
-        nodes = []
+    func object(for ref: String) -> NSObject? { viewTable.object(forKey: ref as NSString) ?? axTable[ref] }
+
+    // MARK: - Snapshot
+
+    func snapshot(_ options: Options = Options()) -> [String: Any] {
+        var nodes = collect(options)
+        if nodes.count > Self.maxNodes {
+            let more = nodes.count - Self.maxNodes
+            nodes = Array(nodes.prefix(Self.maxNodes))
+            nodes.append(["id": "more", "type": "more",
+                          "label": "\(more) more nodes not shown; use query (labelContains / type / within)"])
+        }
+        var result: [String: Any] = ["screen": lastScreen, "nodes": nodes]
+        let exposed = AgentBridge.shared.exposedSnapshots()
+        if !exposed.isEmpty { result["exposed"] = exposed }
+        return result
+    }
+
+    /// Walk the screen and return every node (untruncated), updating the ref tables.
+    @discardableResult
+    func collect(_ options: Options = Options()) -> [[String: Any]] {
+        self.options = options
+        raws = []; visited = []; leaves = []; axFrames = []; suppressLabels = 0; confirmStack = []
 
         let windows = Self.visibleWindows()
         screenBounds = windows.first?.screen.bounds ?? UIScreen.main.bounds
@@ -47,20 +84,161 @@ final class ViewTreeInspector {
             }
         }
 
-        // Reading order (top-to-bottom, left-to-right); assign generated ids in that order.
-        func origin(_ n: [String: Any]) -> CGPoint { (n[Self.frameKey] as? NSValue)?.cgRectValue.origin ?? .zero }
-        let ordered = nodes.enumerated().sorted { a, b in
-            let pa = origin(a.element), pb = origin(b.element)
+        // Reading order: top-to-bottom, then left-to-right.
+        let ordered = raws.enumerated().sorted { a, b in
+            let pa = a.element.frame.origin, pb = b.element.frame.origin
             if abs(pa.y - pb.y) > 4 { return pa.y < pb.y }
             if pa.x != pb.x { return pa.x < pb.x }
             return a.offset < b.offset
-        }.map { $0.element }
-        nodes = renumber(ordered)
+        }.map(\.element)
 
-        var result: [String: Any] = ["screen": Self.screenName(), "nodes": nodes]
-        let exposed = AgentBridge.shared.exposedSnapshots()
-        if !exposed.isEmpty { result["exposed"] = exposed }
-        return result
+        let screen = Self.screenName()
+        let newView = NSMapTable<NSString, UIView>.strongToWeakObjects()
+        var newAX: [String: NSObject] = [:]
+        var occurrences: [String: Int] = [:]
+        var usedRefs = Set<String>()
+        var nodes: [[String: Any]] = []
+
+        for raw in ordered {
+            let ident = Self.accessibilityIdentifier(of: raw.obj) ?? ""
+            let base = ident.isEmpty ? "\(raw.type)|\(raw.label)" : "#\(ident)"
+            let occ = occurrences[base, default: 0]
+            occurrences[base] = occ + 1
+            let key = "\(base)|\(occ)"
+            var ref = refByKey[key] ?? ""
+            if ref.isEmpty || usedRefs.contains(ref) {
+                ref = newRef(ident: ident, occ: occ, prefix: raw.prefix ?? Self.prefixes[raw.type] ?? raw.type, used: usedRefs)
+                remember(key: key, ref: ref)
+            }
+            usedRefs.insert(ref)
+            if let v = raw.obj as? UIView { newView.setObject(v, forKey: ref as NSString) } else { newAX[ref] = raw.obj }
+
+            var node: [String: Any] = ["id": ref, "type": raw.type, "label": raw.label]
+            if let value = raw.value, !value.isEmpty { node["value"] = value }
+            if let enabled = raw.enabled { node["isEnabled"] = enabled }
+            if !raw.actions.isEmpty { node["actions"] = raw.actions }
+            for (k, v) in raw.extra { node[k] = v }
+            if options.debug {
+                node["class"] = NSStringFromClass(type(of: raw.obj))
+                let f = raw.frame
+                node["frame"] = [f.minX, f.minY, f.width, f.height].map { Int($0.rounded()) }
+            }
+            nodes.append(node)
+        }
+
+        // Remember nodes that left the screen so acting on them explains what happened.
+        for ref in lastOrder where !usedRefs.contains(ref) {
+            guard let old = lastNodes[ref] else { continue }
+            if offPage[ref] == nil { offPageOrder.append(ref) }
+            offPage[ref] = OffPage(node: old, screen: lastScreen)
+        }
+        for ref in usedRefs where offPage[ref] != nil {
+            offPage[ref] = nil
+            offPageOrder.removeAll { $0 == ref }
+        }
+        while offPageOrder.count > 50 { offPage[offPageOrder.removeFirst()] = nil }
+
+        viewTable = newView
+        axTable = newAX
+        lastNodes = Dictionary(nodes.map { ($0["id"] as! String, $0) }, uniquingKeysWith: { a, _ in a })
+        lastOrder = nodes.map { $0["id"] as! String }
+        lastScreen = screen
+        return nodes
+    }
+
+    private func newRef(ident: String, occ: Int, prefix: String, used: Set<String>) -> String {
+        if !ident.isEmpty {
+            var n = occ
+            var candidate = n == 0 ? ident : "\(ident)_\(n)"
+            while used.contains(candidate) { n += 1; candidate = "\(ident)_\(n)" }
+            return candidate
+        }
+        var candidate: String
+        repeat {
+            let n = counters[prefix, default: 0]
+            counters[prefix] = n + 1
+            candidate = "\(prefix)_\(n)"
+        } while used.contains(candidate)
+        return candidate
+    }
+
+    private func remember(key: String, ref: String) {
+        if refByKey[key] == nil { keyOrder.append(key) }
+        refByKey[key] = ref
+        while keyOrder.count > 500 { refByKey[keyOrder.removeFirst()] = nil }
+    }
+
+    // MARK: - Query
+
+    func query(id: String?, type: String?, labelContains: String?, within: String?, includeOffPage: Bool) -> [String: Any] {
+        let nodes = collect(options)
+        var pool = nodes
+        var container: [String: Any]?
+        if let within, !within.isEmpty {
+            guard let (cref, cobj) = resolveContainer(within, nodes: nodes) else {
+                return ["error": "no list or container matching '\(within)' on screen"]
+            }
+            var c = lastNodes[cref] ?? ["id": cref]
+            if let total = Self.totalItems(of: cobj) { c["totalItems"] = total }
+            container = c
+            pool = nodes.filter { n in
+                guard let ref = n["id"] as? String, ref != cref, let obj = object(for: ref) else { return false }
+                return Self.isInside(obj, cobj)
+            }
+        }
+        let needle = labelContains?.lowercased()
+        var matches = pool.filter { n in
+            if let id, n["id"] as? String != id { return false }
+            if let type, n["type"] as? String != type { return false }
+            if let needle, !needle.isEmpty {
+                let items = (n["items"] as? [String])?.joined(separator: " ") ?? ""
+                let hay = "\(n["label"] as? String ?? "") \(n["value"] as? String ?? "") \(items)".lowercased()
+                if !hay.contains(needle) { return false }
+            }
+            return true
+        }
+        if includeOffPage {
+            for ref in offPageOrder.reversed() {
+                guard let o = offPage[ref] else { continue }
+                var n = o.node
+                if let id, ref != id { continue }
+                if let type, n["type"] as? String != type { continue }
+                if let needle, !(n["label"] as? String ?? "").lowercased().contains(needle) { continue }
+                n["offPage"] = true
+                n["lastSeenOn"] = o.screen
+                n["actions"] = nil
+                matches.append(n)
+            }
+        }
+        var out: [String: Any] = ["nodes": Array(matches.prefix(Self.maxNodes))]
+        if matches.count > Self.maxNodes { out["more"] = matches.count - Self.maxNodes }
+        if let container { out["container"] = container }
+        return out
+    }
+
+    private func resolveContainer(_ key: String, nodes: [[String: Any]]) -> (String, NSObject)? {
+        if let obj = object(for: key) { return (key, obj) }
+        let containerTypes: Set<String> = ["scroll", "cell", "segmented", "picker"]
+        let k = key.lowercased()
+        for n in nodes where containerTypes.contains(n["type"] as? String ?? "") {
+            if (n["label"] as? String ?? "").lowercased() == k, let ref = n["id"] as? String, let obj = object(for: ref) {
+                return (ref, obj)
+            }
+        }
+        return nil
+    }
+
+    private static func isInside(_ obj: NSObject, _ container: NSObject) -> Bool {
+        if let v = obj as? UIView, let c = container as? UIView { return v.isDescendant(of: c) }
+        let f = (obj as? UIView).map { $0.convert($0.bounds, to: nil) } ?? obj.accessibilityFrame
+        let cf = (container as? UIView).map { $0.convert($0.bounds, to: nil) } ?? container.accessibilityFrame
+        return cf.contains(CGPoint(x: f.midX, y: f.midY))
+    }
+
+    static func totalItems(of obj: NSObject) -> Int? {
+        if let t = obj as? UITableView { return (0..<t.numberOfSections).reduce(0) { $0 + t.numberOfRows(inSection: $1) } }
+        if let c = obj as? UICollectionView { return (0..<c.numberOfSections).reduce(0) { $0 + c.numberOfItems(inSection: $1) } }
+        return nil
     }
 
     // MARK: - Windows / screen name
@@ -69,7 +247,8 @@ final class ViewTreeInspector {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
         return (scene?.windows ?? [])
-            .filter { !$0.isHidden && $0.alpha > 0.01 && !NSStringFromClass(type(of: $0)).contains("Keyboard") }
+            .filter { !$0.isHidden && $0.alpha > 0.01 && !($0 is AgentConfirmWindow)
+                && !NSStringFromClass(type(of: $0)).contains("Keyboard") }
             .sorted { $0.windowLevel.rawValue < $1.windowLevel.rawValue }
     }
 
@@ -116,12 +295,15 @@ final class ViewTreeInspector {
     // MARK: - UIView walk
 
     private func walk(view: UIView) {
-        guard !view.isHidden, view.alpha > 0.01 else { return }
+        guard !view.isHidden, view.alpha > 0.01, !view.agentHidden else { return }
         guard visited.insert(ObjectIdentifier(view)).inserted else { return }
         if view.window != nil, !view.bounds.isEmpty || view is UIWindow {
             let frame = view.convert(view.bounds, to: nil)
             if !frame.intersects(screenBounds) { return }
         }
+        let pushedConfirm = view.agentConfirm != nil
+        if let c = view.agentConfirm { confirmStack.append(c) }
+        defer { if pushedConfirm { confirmStack.removeLast() } }
 
         if emitKnownView(view) { leaves.insert(ObjectIdentifier(view)); return }   // leaf: don't descend
 
@@ -146,33 +328,41 @@ final class ViewTreeInspector {
     private func emitKnownView(_ view: UIView) -> Bool {
         switch view {
         case let tf as UITextField:
-            emit(view, type: "textField",
-                 label: tf.accessibilityLabel ?? tf.placeholder ?? "",
-                 value: tf.isSecureTextEntry && !(tf.text ?? "").isEmpty ? "[redacted]" : (tf.text ?? ""),
+            let secret = tf.isSecureTextEntry || tf.textContentType.map { Self.secretContentTypes.contains($0) } == true
+            emit(view, type: "textField", label: tf.accessibilityLabel ?? tf.placeholder ?? "",
+                 value: tf.text ?? "", secretByDefault: secret,
                  enabled: tf.isEnabled, actions: ["setText", "clear", "tap"])
             return true
         case let tv as UITextView where tv.isEditable:
-            emit(view, type: "textView", label: tv.accessibilityLabel ?? "",
-                 value: tv.isSecureTextEntry ? "[redacted]" : tv.text,
-                 enabled: true, actions: ["setText", "clear"])
+            emit(view, type: "textView", label: tv.accessibilityLabel ?? "", value: tv.text,
+                 secretByDefault: tv.isSecureTextEntry, enabled: true, actions: ["setText", "clear"])
             return true
         case let sw as UISwitch:
             emit(view, type: "switch", label: sw.accessibilityLabel ?? Self.siblingLabel(of: sw) ?? "",
                  value: sw.isOn ? "on" : "off", enabled: sw.isEnabled, actions: ["toggle"])
             return true
         case let sl as UISlider:
-            emit(view, type: "slider", label: sl.accessibilityLabel ?? "", value: String(format: "%g", sl.value),
-                 enabled: sl.isEnabled, actions: ["setValue"])
+            emit(view, type: "slider", label: sl.accessibilityLabel ?? Self.siblingLabel(of: sl) ?? "",
+                 value: String(format: "%g", sl.value), enabled: sl.isEnabled, actions: ["setValue"],
+                 extra: ["min": sl.minimumValue, "max": sl.maximumValue])
             return true
         case let seg as UISegmentedControl:
             let titles = (0..<seg.numberOfSegments).map { seg.titleForSegment(at: $0) ?? "\($0)" }
-            emit(view, type: "segmented", label: titles.joined(separator: "|"),
+            emit(view, type: "segmented", label: seg.accessibilityLabel ?? Self.siblingLabel(of: seg) ?? "",
                  value: seg.selectedSegmentIndex >= 0 ? titles[seg.selectedSegmentIndex] : nil,
-                 enabled: seg.isEnabled, actions: ["select"])
+                 enabled: seg.isEnabled, actions: ["select"], extra: ["items": titles])
+            return true
+        case let picker as UIPickerView:
+            let items = Self.pickerItems(picker)
+            let sel = picker.numberOfComponents > 0 ? picker.selectedRow(inComponent: 0) : -1
+            emit(view, type: "picker", label: picker.accessibilityLabel ?? Self.siblingLabel(of: picker) ?? "",
+                 value: sel >= 0 && sel < items.count ? items[sel] : nil, enabled: true, actions: ["select"],
+                 extra: ["items": items])
             return true
         case let btn as UIButton:
-            emit(view, type: "button", label: Self.label(for: btn), value: nil,
-                 enabled: btn.isEnabled, actions: ["tap"])
+            let label = Self.label(for: btn)
+            emit(view, type: "button", label: label, value: nil, enabled: btn.isEnabled, actions: ["tap"],
+                 defaultConfirm: btn.role == .destructive ? "“\(label)” is a destructive action" : nil)
             return true
         case let ctl as UIControl where NSStringFromClass(type(of: ctl)).contains("TitleControl"):
             let title = Self.label(for: ctl)
@@ -189,8 +379,8 @@ final class ViewTreeInspector {
             if let text = label.text, !text.isEmpty { emit(view, type: "text", label: text, value: nil, enabled: nil, actions: []) }
             return true
         case let cell as UITableViewCell:
-            if let table = Self.enclosingTable(of: cell), table.indexPath(for: cell) == nil { return true } // recycled/stale
-            emitCell(cell, text: Self.texts(in: cell.contentView))
+            if let table = Self.enclosing(UITableView.self, of: cell), table.indexPath(for: cell) == nil { return true } // recycled
+            emitCell(cell, texts: Self.texts(in: cell.contentView))
             suppressLabels += 1
             cell.contentView.subviews.forEach { walk(view: $0) }
             if let acc = cell.accessoryView { walk(view: acc) }
@@ -199,7 +389,7 @@ final class ViewTreeInspector {
         case let cell as UICollectionViewCell:
             // SwiftUI List rows are collection view cells; their semantics come from the AX path.
             if NSStringFromClass(type(of: cell)).contains("SwiftUI") || Self.texts(in: cell.contentView).isEmpty { return false }
-            emitCell(cell, text: Self.texts(in: cell.contentView))
+            emitCell(cell, texts: Self.texts(in: cell.contentView))
             suppressLabels += 1
             cell.contentView.subviews.forEach { walk(view: $0) }
             suppressLabels -= 1
@@ -207,18 +397,32 @@ final class ViewTreeInspector {
         case let scroll as UIScrollView where !(scroll is UITextView):
             let canScroll = scroll.contentSize.height > scroll.bounds.height + 1 || scroll.contentSize.width > scroll.bounds.width + 1
             if canScroll && scroll.isScrollEnabled {
+                var actions = ["scrollDown", "scrollUp"]
+                var extra: [String: Any] = [:]
+                if let total = Self.totalItems(of: scroll) { actions.append("scrollTo"); extra["totalItems"] = total }
                 emit(view, type: "scroll", label: scroll.accessibilityLabel ?? "", value: nil, enabled: nil,
-                     actions: ["scrollDown", "scrollUp"], prefix: "scroll")
+                     actions: actions, prefix: "scroll", extra: extra)
             }
             return false // keep walking content
         default:
+            if let actionable = view as? AgentActionable {
+                let label = view.accessibilityLabel ?? Self.texts(in: view).joined(separator: " ")
+                emit(view, type: "control", label: label, value: view.accessibilityValue, enabled: true,
+                     actions: actionable.agentActionNames)
+                return true
+            }
             return false
         }
     }
 
-    private func emitCell(_ cell: UIView, text: [String]) {
-        let label = cell.accessibilityLabel ?? text.joined(separator: " · ")
-        emit(cell, type: "cell", label: label, value: cell.accessibilityValue, enabled: nil, actions: ["tap"])
+    private func emitCell(_ cell: UIView, texts: [String]) {
+        // First text names the row; the rest (subtitle, detail) is state, so refs survive state changes.
+        // (With the AX runtime on, UIKit reports "" rather than nil for unset cell label/value.)
+        func nonEmpty(_ s: String?) -> String? { s?.isEmpty == false ? s : nil }
+        let label = texts.first ?? nonEmpty(cell.accessibilityLabel) ?? ""
+        let rest = nonEmpty(texts.dropFirst().joined(separator: " · "))
+        emit(cell, type: "cell", label: label, value: rest ?? nonEmpty(cell.accessibilityValue),
+             enabled: nil, actions: ["tap"])
     }
 
     // MARK: - Accessibility element walk (SwiftUI)
@@ -228,7 +432,7 @@ final class ViewTreeInspector {
             // Reached via an accessibility container, so the parent chain was not checked.
             var cur = view.superview
             while let c = cur {
-                if c.isHidden || c.alpha < 0.01 || c is UIControl || leaves.contains(ObjectIdentifier(c)) { return }
+                if c.isHidden || c.alpha < 0.01 || c.agentHidden || c is UIControl || leaves.contains(ObjectIdentifier(c)) { return }
                 cur = c.superview
             }
             walk(view: view)
@@ -241,6 +445,7 @@ final class ViewTreeInspector {
             emitAX(element)
             return
         }
+        if Annotations.of(element).hidden { return }
         for child in Self.accessibilityChildren(of: element) { walk(element: child) }
     }
 
@@ -266,80 +471,50 @@ final class ViewTreeInspector {
         } else {
             type = "text"
         }
-        if label.isEmpty && (value ?? "").isEmpty && actions.isEmpty { return }
-        if actions.isEmpty && suppressLabels > 0 { return }   // already folded into the cell label
+        let hasCustom = !Self.customActionNames(el).isEmpty
+        if label.isEmpty && (value ?? "").isEmpty && actions.isEmpty && !hasCustom { return }
+        if actions.isEmpty && !hasCustom && suppressLabels > 0 { return }   // already folded into the cell label
         let shownValue: String? = type == "switch" ? (value == "1" ? "on" : value == "0" ? "off" : value) : value
-        emit(el, type: type, label: label, value: shownValue, enabled: actions.isEmpty ? nil : enabled, actions: actions)
+        emit(el, type: type, label: label, value: shownValue,
+             enabled: actions.isEmpty && !hasCustom ? nil : enabled,
+             actions: actions, defaultConfirm: Self.destructiveAlertConfirm(el, label: label))
     }
 
     // MARK: - Node emission
 
-    private func emit(_ obj: NSObject, type: String, label: String, value: String?, enabled: Bool?,
-                      actions: [String], prefix: String? = nil) {
-        var id = Self.accessibilityIdentifier(of: obj) ?? ""
-        var generatedPrefix: String?
-        if id.isEmpty || object(for: id) != nil {
-            let p = prefix ?? Self.prefixes[type] ?? type
-            let n = counters[p, default: 0]
-            counters[p] = n + 1
-            id = "~\(p)_\(n)"
-            generatedPrefix = p
-        }
-        if let view = obj as? UIView {
-            if label.isEmpty, view.window != nil {
-                let center = view.convert(CGPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+    private func emit(_ obj: NSObject, type: String, label: String, value: String?, secretByDefault: Bool = false,
+                      enabled: Bool?, actions: [String], prefix: String? = nil, extra: [String: Any] = [:],
+                      defaultConfirm: String? = nil) {
+        let ann = Annotations.of(obj)
+        if ann.hidden { return }
+        let frame = (obj as? UIView).map { $0.convert($0.bounds, to: nil) } ?? obj.accessibilityFrame
+        if obj is UIView {
+            // The UIKit view behind a SwiftUI control (e.g. UISwitch behind Toggle) duplicates its AX node.
+            if label.isEmpty {
+                let center = CGPoint(x: frame.midX, y: frame.midY)
                 if axFrames.contains(where: { $0.type == type && $0.frame.contains(center) }) { return }
             }
-            viewTable.setObject(view, forKey: id as NSString)
         } else {
-            axTable[id] = obj
-            axFrames.append((type, obj.accessibilityFrame))
+            axFrames.append((type, frame))
         }
 
-        var node: [String: Any] = ["id": id, "type": type, "label": label]
-        let f = (obj as? UIView).map { $0.convert($0.bounds, to: nil) } ?? obj.accessibilityFrame
-        node[Self.frameKey] = NSValue(cgRect: f)
-        if let value, !value.isEmpty { node["value"] = value }
-        if let enabled { node["isEnabled"] = enabled }
-        if !actions.isEmpty { node["actions"] = actions }
-        if let generatedPrefix { node["_gen"] = generatedPrefix }
-        if debug {
-            node["class"] = NSStringFromClass(Swift.type(of: obj))
-            node["frame"] = [f.minX, f.minY, f.width, f.height].map { Int($0.rounded()) }
-        }
-        nodes.append(node)
-    }
+        var actions = actions
+        for custom in Self.customActionNames(obj) where !actions.contains(custom) { actions.append(custom) }
 
-    private static let frameKey = "_frame"
-
-    /// Generated ids (btn_3...) follow reading order so they stay stable across identical screens.
-    private func renumber(_ ordered: [[String: Any]]) -> [[String: Any]] {
-        var counts: [String: Int] = [:]
-        let newView = NSMapTable<NSString, UIView>.strongToWeakObjects()
-        var newAX: [String: NSObject] = [:]
-        let out: [[String: Any]] = ordered.map { n in
-            var n = n
-            n[Self.frameKey] = nil
-            let old = n["id"] as! String
-            let obj = object(for: old)
-            var id = old
-            if let gen = n["_gen"] as? String {
-                n["_gen"] = nil
-                let k = counts[gen, default: 0]; counts[gen] = k + 1
-                id = "\(gen)_\(k)"
-            }
-            n["id"] = id
-            if let v = obj as? UIView { newView.setObject(v, forKey: id as NSString) } else if let o = obj { newAX[id] = o }
-            return n
+        var extra = extra
+        let shownValue = (ann.secret || secretByDefault) && !(value ?? "").isEmpty ? "[redacted]" : value
+        if let confirm = ann.confirm ?? confirmStack.last ?? defaultConfirm, !actions.isEmpty { extra["confirm"] = confirm }
+        if options.sources || options.debug {
+            if let source = ann.source { extra["source"] = source }
+            if let handler = Self.handler(of: obj) { extra["handler"] = handler }
         }
-        viewTable = newView
-        axTable = newAX
-        return out
+        raws.append(Raw(obj: obj, type: type, label: label, value: shownValue, enabled: enabled,
+                        actions: actions, frame: frame, extra: extra, prefix: prefix))
     }
 
     private static let prefixes = ["button": "btn", "textField": "input", "textView": "input", "switch": "switch",
-                                   "slider": "slider", "segmented": "seg", "text": "txt", "cell": "cell",
-                                   "header": "hdr", "image": "img", "link": "link"]
+                                   "slider": "slider", "segmented": "seg", "picker": "picker", "text": "txt",
+                                   "cell": "cell", "header": "hdr", "image": "img", "link": "link", "control": "ctl"]
 
     // MARK: - Helpers
 
@@ -347,6 +522,86 @@ final class ViewTreeInspector {
         if #available(iOS 17.0, *) { return .toggleButton }
         return UIAccessibilityTraits(rawValue: 1 << 53)
     }()
+
+    private static let secretContentTypes: Set<UITextContentType> = {
+        var s: Set<UITextContentType> = [.password, .newPassword, .oneTimeCode, .creditCardNumber]
+        if #available(iOS 17.0, *) { s.insert(.creditCardSecurityCode) }
+        return s
+    }()
+
+    /// Accessibility custom actions (swipe actions, SwiftUI .accessibilityAction / .agentAction) and AgentActionable names.
+    static func customActionNames(_ obj: NSObject) -> [String] {
+        var names = (obj.accessibilityCustomActions ?? []).map(\.name).filter { !$0.isEmpty }
+        if let cell = obj as? UITableViewCell {
+            names += swipeActions(for: cell).compactMap(\.title).filter { !names.contains($0) }
+        }
+        if let a = obj as? AgentActionable { names += a.agentActionNames }
+        return names
+    }
+
+    /// UIAlertController actions with .destructive style need a person by default.
+    static func destructiveAlertConfirm(_ el: NSObject, label: String) -> String? {
+        guard NSStringFromClass(type(of: el)).contains("AlertControllerActionView"),
+              el.responds(to: NSSelectorFromString("action")),
+              let action = el.value(forKey: "action") as? UIAlertAction, action.style == .destructive else { return nil }
+        return "“\(label)” is a destructive alert action"
+    }
+
+    /// Where a control's behaviour lives: target-action pairs, or a list's selection delegate.
+    static func handler(of obj: NSObject) -> String? {
+        if let ctl = obj as? UIControl {
+            var out: [String] = []
+            for target in ctl.allTargets {
+                let base = (target as AnyHashable).base   // allTargets boxes targets in AnyHashable
+                let cls = String(describing: type(of: base))
+                if cls.hasPrefix("_") || isFrameworkType(type(of: base)) { continue }
+                for ev: UIControl.Event in [.touchUpInside, .valueChanged, .primaryActionTriggered, .editingChanged] {
+                    for sel in ctl.actions(forTarget: target, forControlEvent: ev) ?? [] where !out.contains("\(cls).\(sel)") {
+                        out.append("\(cls).\(sel)")
+                    }
+                }
+            }
+            return out.isEmpty ? nil : out.joined(separator: ", ")
+        }
+        if let cell = obj as? UITableViewCell, let table = enclosing(UITableView.self, of: cell), let d = table.delegate,
+           d.responds(to: #selector(UITableViewDelegate.tableView(_:didSelectRowAt:))) {
+            return "\(type(of: d)).tableView(_:didSelectRowAt:)"
+        }
+        if let cell = obj as? UICollectionViewCell, let cv = enclosing(UICollectionView.self, of: cell), let d = cv.delegate,
+           d.responds(to: #selector(UICollectionViewDelegate.collectionView(_:didSelectItemAt:))) {
+            return "\(type(of: d)).collectionView(_:didSelectItemAt:)"
+        }
+        return nil
+    }
+
+    /// True for classes that live in Apple's UI frameworks rather than the app.
+    static func isFrameworkType(_ t: Any.Type) -> Bool {
+        if let cls = t as? AnyClass {
+            let image = Bundle(for: cls).bundlePath
+            if image.hasPrefix("/System/") || image.contains("/RuntimeRoot/System/") { return true }
+        }
+        let module = String(reflecting: t).split(separator: ".").first.map(String.init) ?? ""
+        return ["SwiftUI", "UIKitCore", "UIKit", "SwiftUICore"].contains(module)
+    }
+
+    /// Swipe actions a table delegate offers for a cell (trailing first), via the public UIContextualAction API.
+    static func swipeActions(for cell: UITableViewCell) -> [UIContextualAction] {
+        guard let table = enclosing(UITableView.self, of: cell), let ip = table.indexPath(for: cell),
+              let d = table.delegate else { return [] }
+        let trailing = d.tableView?(table, trailingSwipeActionsConfigurationForRowAt: ip)?.actions ?? []
+        let leading = d.tableView?(table, leadingSwipeActionsConfigurationForRowAt: ip)?.actions ?? []
+        return trailing + leading
+    }
+
+    static func pickerItems(_ picker: UIPickerView) -> [String] {
+        guard picker.numberOfComponents > 0 else { return [] }
+        let rows = min(picker.numberOfRows(inComponent: 0), 50)
+        return (0..<rows).map { row in
+            picker.delegate?.pickerView?(picker, titleForRow: row, forComponent: 0)
+                ?? picker.delegate?.pickerView?(picker, attributedTitleForRow: row, forComponent: 0)?.string
+                ?? "\(row)"
+        }
+    }
 
     static func isAccessibilityContainer(_ obj: NSObject) -> Bool {
         if obj.isAccessibilityElement { return false }
@@ -362,9 +617,9 @@ final class ViewTreeInspector {
         return (0..<count).compactMap { obj.accessibilityElement(at: $0) as? NSObject }
     }
 
-    static func enclosingTable(of view: UIView) -> UITableView? {
+    static func enclosing<T: UIView>(_ type: T.Type, of view: UIView) -> T? {
         var v = view.superview
-        while let cur = v { if let t = cur as? UITableView { return t }; v = cur.superview }
+        while let cur = v { if let t = cur as? T { return t }; v = cur.superview }
         return nil
     }
 
@@ -399,7 +654,7 @@ final class ViewTreeInspector {
         return out
     }
 
-    /// A UISwitch without its own label usually sits next to a UILabel in the same row.
+    /// A control without its own label usually sits next to a UILabel in the same row.
     static func siblingLabel(of view: UIView) -> String? {
         guard let parent = view.superview else { return nil }
         return parent.subviews.compactMap { ($0 as? UILabel)?.text }.first { !$0.isEmpty }

@@ -9,6 +9,7 @@ struct ActionError: Error, CustomStringConvertible {
 @MainActor
 enum ActionExecutor {
     static func perform(_ action: String, on target: NSObject, value: Any?) throws {
+        if try performCustom(action, on: target, value: value) { return }
         switch (action, target) {
         case ("setText", let tf as UITextField): try setText(tf, string(value))
         case ("setText", let tv as UITextView): tv.text = string(value); tv.delegate?.textViewDidChange?(tv)
@@ -32,6 +33,17 @@ enum ActionExecutor {
             guard let idx, idx >= 0, idx < seg.numberOfSegments else { throw ActionError("no segment '\(s)'") }
             seg.selectedSegmentIndex = idx
             seg.sendActions(for: .valueChanged)
+        case ("select", let picker as UIPickerView):
+            let s = string(value)
+            let items = ViewTreeInspector.pickerItems(picker)
+            let idx = Int(s) ?? items.firstIndex(of: s) ?? items.firstIndex { $0.localizedCaseInsensitiveContains(s) }
+            guard let idx, idx >= 0, idx < picker.numberOfRows(inComponent: 0) else {
+                throw ActionError("no row '\(s)'; items: \(items.joined(separator: ", "))")
+            }
+            picker.selectRow(idx, inComponent: 0, animated: false)
+            picker.delegate?.pickerView?(picker, didSelectRow: idx, inComponent: 0)
+        case ("scrollTo", let sv as UIScrollView):
+            try scrollTo(sv, string(value))
         case ("increment", _): target.accessibilityIncrement()
         case ("decrement", _): target.accessibilityDecrement()
 
@@ -40,6 +52,65 @@ enum ActionExecutor {
 
         default:
             throw ActionError("action '\(action)' not supported on \(type(of: target))")
+        }
+    }
+
+    /// Accessibility custom actions (swipe actions, SwiftUI .accessibilityAction / .agentAction) and
+    /// AgentActionable views. Built-in action names win, so a custom "tap" can't shadow the real one.
+    private static let builtIns: Set<String> = ["setText", "clear", "toggle", "tap", "activate", "setValue", "select",
+                                                "increment", "decrement", "scrollDown", "scrollUp", "scrollTo"]
+
+    private static func performCustom(_ action: String, on target: NSObject, value: Any?) throws -> Bool {
+        guard !builtIns.contains(action) else { return false }
+        if let actionable = target as? AgentActionable, actionable.agentActionNames.contains(action) {
+            try actionable.agentPerform(action, value: value)
+            return true
+        }
+        if let cell = target as? UITableViewCell,
+           let swipe = ViewTreeInspector.swipeActions(for: cell).first(where: { $0.title == action }) {
+            swipe.handler(swipe, cell) { _ in }
+            return true
+        }
+        guard let custom = (target.accessibilityCustomActions ?? []).first(where: {
+            $0.name.compare(action, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+        }) else { return false }
+        AgentActionContext.value = value.flatMap { $0 is NSNull ? nil : "\($0)" }
+        defer { AgentActionContext.value = nil }
+        let ok: Bool
+        if let handler = custom.actionHandler {
+            ok = handler(custom)
+        } else if let t = custom.target as? NSObject {
+            let sel = custom.selector
+            ok = (t.perform(sel, with: custom)?.takeUnretainedValue() as? NSNumber)?.boolValue ?? true
+        } else {
+            ok = false
+        }
+        if !ok { throw ActionError("custom action '\(custom.name)' reported failure") }
+        return true
+    }
+
+    /// Scroll a table/collection so the item at a (flattened) index is visible.
+    private static func scrollTo(_ sv: UIScrollView, _ value: String) throws {
+        guard let index = Int(value), index >= 0 else { throw ActionError("scrollTo needs an item index (0-based)") }
+        func indexPath(sections: Int, count: (Int) -> Int) -> IndexPath? {
+            var remaining = index
+            for s in 0..<sections {
+                let n = count(s)
+                if remaining < n { return IndexPath(item: remaining, section: s) }
+                remaining -= n
+            }
+            return nil
+        }
+        if let t = sv as? UITableView {
+            guard let ip = indexPath(sections: t.numberOfSections, count: t.numberOfRows) else {
+                throw ActionError("index \(index) out of range") }
+            t.scrollToRow(at: IndexPath(row: ip.item, section: ip.section), at: .middle, animated: false)
+        } else if let c = sv as? UICollectionView {
+            guard let ip = indexPath(sections: c.numberOfSections, count: c.numberOfItems) else {
+                throw ActionError("index \(index) out of range") }
+            c.scrollToItem(at: ip, at: .centeredVertically, animated: false)
+        } else {
+            throw ActionError("scrollTo only works on lists")
         }
     }
 
