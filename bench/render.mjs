@@ -1,6 +1,6 @@
-// Render a bridge /snapshot JSON (stdin) the way ios-bridge-mcp v2 does (text format).
+// Render a bridge /snapshot JSON (stdin) the way ios-bridge-mcp does (text format; mirrors line() in src/index.ts).
 const DEFAULT_ACTIONS = { button: "tap", cell: "tap", link: "tap", textField: "setText,clear,tap", textView: "setText,clear",
-  switch: "toggle", slider: "setValue", segmented: "select", scroll: "scrollDown,scrollUp" };
+  switch: "toggle", slider: "setValue", segmented: "select", picker: "select", scroll: "scrollDown,scrollUp" };
 let raw = ""; for await (const c of process.stdin) raw += c;
 const s = JSON.parse(raw);
 const line = (n) => {
@@ -10,6 +10,9 @@ const line = (n) => {
   if (n.isEnabled === false) t += " (disabled)";
   const a = (n.actions ?? []).join(",");
   if (a && a !== DEFAULT_ACTIONS[n.type]) t += ` [${a}]`;
+  if (n.items?.length) t += ` items=${n.items.join("|")}`;
+  if (n.totalItems !== undefined) t += ` totalItems=${n.totalItems}`;
+  if (n.confirm) t += ` !confirm=${JSON.stringify(n.confirm)}`;
   return t;
 };
 const out = [`screen: ${s.screen}`, ...s.nodes.map(line)];

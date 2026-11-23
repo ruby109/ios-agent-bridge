@@ -1,19 +1,21 @@
 screen: SettingsViewController (Settings)
-scroll_0 scroll
+scroll_0 scroll [scrollDown,scrollUp,scrollTo] totalItems=40
 BackButton button "Login"
-hdr_0 header "Settings"
-cell_0 cell "Option 1"
-cell_1 cell "Option 2"
-cell_2 cell "Option 3"
-cell_3 cell "Option 4"
-cell_4 cell "Option 5"
-cell_5 cell "Option 6"
-cell_6 cell "Option 7"
-cell_7 cell "Option 8"
-cell_8 cell "Option 9"
-cell_9 cell "Option 10"
-cell_10 cell "Option 11"
-cell_11 cell "Option 12"
-cell_12 cell "Option 13"
-cell_13 cell "Option 14"
+hdr_3 header "Settings"
+txt_5 text "Text size"
+seg_0 segmented "Text size" ="Medium" items=Small|Medium|Large
+txt_6 text "Region"
+picker_0 picker "Region" ="Asia" items=Asia|Europe|Americas|Africa|Oceania
+ctl_0 control "Star rating" [rate]
+btn_10 button "Delete all data" !confirm="“Delete all data” is a destructive action"
+cell_0 cell "Option 1" [tap,Delete]
+cell_1 cell "Option 2" [tap,Delete]
+cell_2 cell "Option 3" [tap,Delete]
+cell_3 cell "Option 4" [tap,Delete]
+cell_4 cell "Option 5" [tap,Delete]
+cell_5 cell "Option 6" [tap,Delete]
+cell_6 cell "Option 7" [tap,Delete]
+cell_7 cell "Option 8" [tap,Delete]
+cell_8 cell "Option 9" [tap,Delete]
+cell_9 cell "Option 10" [tap,Delete]
 exposed: {"session":{"email":"t@e.com","loginCount":1}}

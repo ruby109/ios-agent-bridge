@@ -84,6 +84,20 @@
   "answer": "Selected: Item 12; enabled: Option 3, Option 30"
  },
  {
+  "run": "bridge-p12-3",
+  "turns": 11,
+  "tool_calls": 10,
+  "images": 0,
+  "tool_result_chars": 4948,
+  "input_total": 100313,
+  "cache_write": 9630,
+  "uncached": 20,
+  "output": 933,
+  "cost": 0.057,
+  "secs": 24,
+  "answer": "Selected: Item 12; enabled: Option 3, Option 30"
+ },
+ {
   "run": "bridgev1-1",
   "turns": 14,
   "tool_calls": 13,
@@ -194,5 +208,47 @@
   "cost": 0.0947,
   "secs": 54,
   "answer": "Selected: Item 12; enabled: Option 3, Option 30"
+ },
+ {
+  "run": "simuse-p12-1",
+  "turns": 12,
+  "tool_calls": 11,
+  "images": 0,
+  "tool_result_chars": 12543,
+  "input_total": 214136,
+  "cache_write": 20951,
+  "uncached": 22,
+  "output": 1421,
+  "cost": 0.1174,
+  "secs": 72,
+  "answer": "Selected: Item 12 — enabled Settings options: Option 3, Option 30"
+ },
+ {
+  "run": "simuse-p12-2",
+  "turns": 11,
+  "tool_calls": 10,
+  "images": 0,
+  "tool_result_chars": 7324,
+  "input_total": 196104,
+  "cache_write": 18086,
+  "uncached": 22,
+  "output": 1364,
+  "cost": 0.1038,
+  "secs": 69,
+  "answer": "Selected: Item 12; enabled: Option 3, Option 30"
+ },
+ {
+  "run": "simuse-p12-3",
+  "turns": 11,
+  "tool_calls": 10,
+  "images": 0,
+  "tool_result_chars": 9540,
+  "input_total": 201627,
+  "cache_write": 19472,
+  "uncached": 22,
+  "output": 1457,
+  "cost": 0.1107,
+  "secs": 71,
+  "answer": "Selected: Item 12; enabled Settings options: Option 3, Option 30"
  }
 ]

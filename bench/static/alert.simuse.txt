@@ -1,7 +1,7 @@
 App: DemoApp  402x874
 
 [Top  y<120]
-  @1  StaticText  "00:46"  (50,22 49x20)
+  @1  StaticText  "01:41"  (53,22 43x20)
   @2  GenericElement  "灵动岛，空"  (138,14 125x37)
   @3  GenericElement  "蜂窝网络"  (288,26 19x13)
   @4  GenericElement  "SSID, 3（共3格Wi-Fi信号）"  #3（共3格Wi-Fi信号）  (315,26 17x12)

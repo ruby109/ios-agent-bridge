@@ -128,7 +128,15 @@ Run with `bench/run.sh <mode> <n>` and summarised by `bench/report.py` (committe
 | sim-use CLI + its SKILL.md | 4 | 4/4 | 9.5 | 8.4k | 196k (median 158k) | $0.106 (median $0.095) | 76 s |
 | Screenshots + coordinate taps | 1 | 1/1 | 27 (13 images) | — | 412k | $0.237 | 81 s |
 
-After P1/P2, two more bridge runs (`bridge-p12-*`) were 2/2 correct: 10–11 calls, 91–100k input tokens, $0.059–0.066, 22–24 s. The demo screens had grown by then (extra rows and a Settings header), so these aren't a strict comparison with the table above.
+### Rerun after P1/P2 (current demo app, `*-p12-*`)
+The demo screens grew in this branch (extra rows, a Settings header with a segmented control, picker and destructive button, and swipe actions), so both tools were rerun on the same app with the same task and model:
+
+| Approach | Runs | Correct | Tool calls | Tool output chars | Input tokens | Output tokens | Cost | Time |
+|---|---|---|---|---|---|---|---|---|
+| **Bridge MCP 0.3** | 3 | 3/3 | 10.3 | 5.2k | **97k** | 960 | **$0.061** | **23 s** |
+| sim-use CLI + its SKILL.md | 3 | 3/3 | 10.3 | 9.8k | 204k | 1,414 | $0.111 | 71 s |
+
+The bridge used 52% fewer input tokens, cost 45% less, and finished 3× faster with the same number of calls. About 70k of sim-use's input is its SKILL.md being re-sent every turn: 6.3k tokens, cached, over roughly 11 turns. Without that, the gap would be about 30%.
 
 A fifth sim-use run was excluded. sim-use correctly flagged my harness's app relaunch as a crash and stopped to ask, which is a harness artifact; fixed with `sim-use app-state --reset`.
 
@@ -136,14 +144,16 @@ A fifth sim-use run was excluded. sim-use correctly flagged my harness's app rel
 
 | Screen | Bridge text (MCP v2) | Bridge JSON (HTTP) | sim-use `ui` text | sim-use `--json --no-raw` | sim-use `--json` | Screenshot* |
 |---|---|---|---|---|---|---|
-| Login (UIKit) | **137** | 362 | 520 | 1,876 | 4,942 | ~1,500 |
-| Home (SwiftUI List) | **271** | 733 | 654 | 2,844 | 7,520 | ~1,500 |
+| Login (UIKit) | **150** | 410 | 455 | 2,013 | 5,266 | ~1,500 |
+| Home (SwiftUI List) | **352** | 732 | 669 | 2,874 | 7,654 | ~1,500 |
 | Alert | **82** | 134 | 260 | 1,029 | 3,000 | ~1,500 |
-| Settings (UITableView) | **273** | 637 | 676 | 2,896 | 7,964 | ~1,500 |
+| Settings (UITableView) | **467** | 842 | 717 | 3,141 | 8,484 | ~1,500 |
+
+Measured on the current demo app. The Settings line costs more than before because nodes now carry `items`, `!confirm`, swipe actions and `totalItems`, information sim-use doesn't report.
 
 \*1206×2622 px, which Claude scales to about 721×1568 ≈ 1.5k tokens (estimated from the documented formula, not measured).
 
-**Fixed overhead**: the 3 MCP tool schemas cost 857 tokens. sim-use's SKILL.md costs 6,320, and its references add 28 KB more when loaded.
+**Fixed overhead**: the MCP tool schemas cost 857 tokens (3 tools, v2); with `ios_events` and the new parameters (0.3) they cost 1,293. sim-use's SKILL.md costs 6,320, and its references add 28 KB more when loaded.
 
 ## What the bridge can't do (sim-use can)
 - **Real touches**: `sendActions` and `accessibilityActivate` skip hit-testing, so a button hidden under an overlay still "taps".
