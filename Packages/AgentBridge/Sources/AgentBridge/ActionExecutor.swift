@@ -89,9 +89,33 @@ enum ActionExecutor {
         return true
     }
 
+    static func scrollToEdge(_ sv: UIScrollView, top: Bool) {
+        let inset = sv.adjustedContentInset
+        let y = top ? -inset.top : max(-inset.top, sv.contentSize.height - sv.bounds.height + inset.bottom)
+        sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: y), animated: false)
+    }
+
+    /// Scroll down by most of a page. Returns false when already at the end.
+    static func page(_ sv: UIScrollView) -> Bool {
+        let before = sv.contentOffset
+        scroll(sv, by: 0.7)
+        return sv.contentOffset != before
+    }
+
+    /// Scroll so an element sits in the middle of the scroll view's visible area.
+    static func reveal(_ obj: NSObject, in sv: UIScrollView) {
+        let frame = (obj as? UIView).map { $0.convert($0.bounds, to: nil) } ?? obj.accessibilityFrame
+        let svFrame = sv.convert(sv.bounds, to: nil)
+        let inset = sv.adjustedContentInset
+        let visibleMid = svFrame.minY + inset.top + (svFrame.height - inset.top - inset.bottom) / 2
+        var y = sv.contentOffset.y + (frame.midY - visibleMid)
+        y = max(-inset.top, min(y, sv.contentSize.height - sv.bounds.height + inset.bottom))
+        sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: y), animated: false)
+    }
+
     /// Scroll a table/collection so the item at a (flattened) index is visible.
     private static func scrollTo(_ sv: UIScrollView, _ value: String) throws {
-        guard let index = Int(value), index >= 0 else { throw ActionError("scrollTo needs an item index (0-based)") }
+        guard let index = Int(value), index >= 0 else { throw ActionError("scrollTo needs an item index (0-based) or a label") }
         func indexPath(sections: Int, count: (Int) -> Int) -> IndexPath? {
             var remaining = index
             for s in 0..<sections {

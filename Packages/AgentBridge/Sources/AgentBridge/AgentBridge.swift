@@ -125,8 +125,13 @@ public final class AgentBridge {
                 if let refusal = await PermissionGate.check(step, allow: allow, timeout: allowTimeout) {
                     return ["ok": false, "error": refusal, "snapshot": inspector.snapshot()]
                 }
-                do { try ActionExecutor.perform(action, on: target, value: value) }
-                catch let e { error = "\(e)" }
+                do {
+                    if action == "scrollTo", let sv = target as? UIScrollView, let label = value as? String, Int(label) == nil {
+                        try await scrollTo(label: label, in: sv, ref: targetId)
+                    } else {
+                        try ActionExecutor.perform(action, on: target, value: value)
+                    }
+                } catch let e { error = "\(e)" }
             }
         }
         await ActionExecutor.settle()
@@ -134,6 +139,30 @@ public final class AgentBridge {
         var out: [String: Any] = ["ok": error == nil, "snapshot": inspector.snapshot()]
         out["error"] = error ?? NSNull()
         return out
+    }
+
+    /// `scrollTo` with a label: page through the list (from the top) until a node inside it matches, then centre it.
+    /// Works for SwiftUI lists too, whose off-screen rows don't exist until scrolled to.
+    private func scrollTo(label: String, in sv: UIScrollView, ref: String) async throws {
+        let needle = label.lowercased()
+        // Exact label first over the whole list ("Item 2" must not stop at "Item 20"), then substring.
+        func find(exact: Bool) -> NSObject? {
+            let nodes = (inspector.query(id: nil, type: nil, labelContains: label, within: ref, includeOffPage: false)["nodes"]
+                as? [[String: Any]]) ?? []
+            let hit = exact ? nodes.first { ($0["label"] as? String)?.lowercased() == needle } : nodes.first
+            return (hit?["id"] as? String).flatMap { inspector.object(for: $0) }
+        }
+        func step() async { sv.layoutIfNeeded(); try? await Task.sleep(nanoseconds: 60_000_000) }
+        for exact in [true, false] {
+            if let hit = find(exact: exact) { ActionExecutor.reveal(hit, in: sv); return }
+            ActionExecutor.scrollToEdge(sv, top: true); await step()
+            for _ in 0..<60 {
+                if let hit = find(exact: exact) { ActionExecutor.reveal(hit, in: sv); return }
+                guard ActionExecutor.page(sv) else { break }   // reached the end
+                await step()
+            }
+        }
+        throw ActionError("no item matching '\(label)' in \(ref)")
     }
 
     private enum Resolution { case success((NSObject, AgentStep)), failure(String) }

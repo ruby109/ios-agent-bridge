@@ -104,7 +104,7 @@ final class EventHub {
         }
         for ref in order {
             guard let new = byRef[ref], let old = base.nodes[ref] else { continue }
-            for key in ["value", "isEnabled"] {
+            for key in ["label", "value", "isEnabled"] {
                 let nv = new[key].map { "\($0)" }, ov = old[key].map { "\($0)" }
                 if nv != ov {
                     record(source: source, kind: "change", ref: ref, type: new["type"] as? String,

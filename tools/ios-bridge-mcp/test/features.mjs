@@ -79,6 +79,8 @@ check("SwiftUI agentAction listed as an action", rating?.actions?.includes("rate
 const rated = await act(rating.id, "rate", "4");
 check(INJECTED ? "agentAction runs (no value channel when injected)" : "agentAction receives its value",
   rated.ok && (INJECTED || find(rated.snapshot, (n) => n.label === "Rating: 4")), JSON.stringify(rated.error));
+if (!INJECTED) check("text keeps its ref when the number in its label changes",
+  find(rated.snapshot, (n) => n.label === "Rating: 4")?.id === rating.id);
 
 const item2 = find(s, (n) => n.label === "Item 2");
 check("SwiftUI swipeActions surface as custom actions", item2?.actions?.includes("Favorite"), JSON.stringify(item2));
@@ -105,6 +107,16 @@ check("query within a list returns its rows + totalItems", within.container?.tot
   JSON.stringify(within.container));
 const scrolled = await act(list.id, "scrollTo", 35);
 check("scrollTo brings a far row on screen", find(scrolled.snapshot, (n) => n.label === "Item 30"), scrolled.error);
+const overlap = scrolled.snapshot.nodes.filter((n) => n.type === "button" && /^Item /.test(n.label));
+const nav = find(scrolled.snapshot, (n) => n.id === "BackButton");
+check("rows scrolled under the navigation bar are left out",
+  nav && scrolled.snapshot.nodes.indexOf(nav) < scrolled.snapshot.nodes.indexOf(overlap[0]),
+  scrolled.snapshot.nodes.slice(0, 4).map((n) => n.label).join(", "));
+const byName = await act(list.id, "scrollTo", "Item 2");
+check("scrollTo by label pages back to an exact match (not Item 20)",
+  byName.ok && find(byName.snapshot, (n) => n.label === "Item 2"), byName.error);
+const missing = await act(list.id, "scrollTo", "No such row");
+check("scrollTo by label reports a missing row", !missing.ok && /no item matching/.test(missing.error), missing.error);
 
 const back = await act("BackButton", "tap");
 const gone = await act(del.id, "tap");

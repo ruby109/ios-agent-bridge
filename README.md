@@ -37,7 +37,7 @@ curl 'localhost:8765/snapshot?debug=1'         # adds class + frame per node
 cd tools/ios-bridge-mcp && npm install && npm run build
 claude mcp add ios-bridge -- node "$PWD/dist/index.js"
 node test/smoke.mjs                            # MCP stdio end-to-end test (app on the Login screen)
-node test/features.mjs                         # P1/P2 feature suite: 38 checks, uses sim-use for real "person" taps
+node test/features.mjs                         # P1/P2 feature suite: 42 checks, uses sim-use for real "person" taps
 ```
 
 ### B: Injection, with no source changes
@@ -47,7 +47,7 @@ AGENT_BRIDGE_PORT=9000 scripts/inject.sh com.example.MyApp
 ```
 `scripts/build-dylib.sh` builds a universal (arm64 + x86_64) Simulator dylib from the same sources, plus `Injection/constructor.c`. `inject.sh` launches the app with `SIMCTL_CHILD_DYLD_INSERT_LIBRARIES`. The constructor waits for `didFinishLaunching` before starting the bridge. Environment variables: `AGENT_BRIDGE_PORT`, and `AGENT_BRIDGE_DISABLE=1` to load without starting. Injection works for any Simulator build, Release included.
 
-The app doesn't need to know about the bridge. It can still opt into SwiftUI annotations through the raw convention `.accessibilityCustomContent(Text(verbatim: "agent.confirm"), Text(verbatim: "…"))`, using the keys `agent.confirm`, `agent.hidden`, `agent.secret` and `agent.source` (see `DemoApp/DemoApp/AgentShim.swift`). Verified with `DemoAppPlain`, which has no bridge symbols: `INJECTED=1 node test/features.mjs` passes 36/36; the 2 `AgentActionable` checks need the package. Don't inject into an app that already links the package: both copies would compete for the port.
+The app doesn't need to know about the bridge. It can still opt into SwiftUI annotations through the raw convention `.accessibilityCustomContent(Text(verbatim: "agent.confirm"), Text(verbatim: "…"))`, using the keys `agent.confirm`, `agent.hidden`, `agent.secret` and `agent.source` (see `DemoApp/DemoApp/AgentShim.swift`). Verified with `DemoAppPlain`, which has no bridge symbols: `INJECTED=1 node test/features.mjs` passes 39/39; 3 checks need the package (2 `AgentActionable`, 1 `agentAction` value). Don't inject into an app that already links the package: both copies would compete for the port.
 
 ### HTTP contract
 - `GET /snapshot[?sources=1][&debug=1]` → `{screen, nodes:[…], exposed?}`.
@@ -58,7 +58,7 @@ The app doesn't need to know about the bridge. It can still opt into SwiftUI ann
 - `GET /events?since=<seq>&wait=<s>` → `{events, last}`. Long-polls for up to 60 s.
 
 Actions:
-- Built-in: `tap`, `setText`, `clear`, `toggle`, `setValue` (slider), `select` (segmented or picker; value is an index or a title), `increment`/`decrement` (adjustable), `scrollDown`/`scrollUp`, `scrollTo` (lists; value is an item index).
+- Built-in: `tap`, `setText`, `clear`, `toggle`, `setValue` (slider), `select` (segmented or picker; value is an index or a title), `increment`/`decrement` (adjustable), `scrollDown`/`scrollUp`, `scrollTo` (lists; value is an item index or a label).
 - Custom, discovered automatically: accessibility custom actions, which covers SwiftUI `.swipeActions`, `.accessibilityAction(named:)` and `.agentAction`; UIKit table swipe actions; and `AgentActionable` views.
 
 Node types: `button textField textView switch slider segmented picker cell text header image link scroll control`.
@@ -78,11 +78,13 @@ Node types: `button textField textView switch slider segmented picker cell text 
 - **Stable refs**:
   - A node keeps its ref across snapshots: `accessibilityIdentifier` when set, otherwise the type, label and occurrence index, with the 500 most recent remembered.
   - Cells use their first text as the label and the rest as the value, so toggling a row doesn't change its ref.
+  - A node whose label changes in place (SwiftUI `Text("Rating: \(n)")`) keeps its ref when type, position and the label without numbers match. This is skipped when more than 4 nodes are new at once (scrolling), so a different row landing in the same spot never inherits a ref. The change shows up as `~ txt_2 text "Rating: 4"` in the MCP diff and as a `label` change event.
+  - Content under the navigation bar, tab bar, toolbar or status bar is left out: the person can't tap it, and it would otherwise sort above the bar.
   - Nodes that leave the screen are remembered (50). Acting on one says `"… is no longer on screen (last seen on Home)"`, and `query {offPage:true}` lists them.
 - **Long lists**:
   - Snapshots are cut at 100 nodes.
   - `query {within: <list id or label>}` returns only the nodes inside that list, plus its `totalItems` from the data source.
-  - `scrollTo` jumps to an index. Segmented controls and pickers report `items`.
+  - `scrollTo` jumps to an index, or pages from the top until a row with that label appears (exact match first, then substring), so it works on SwiftUI lists whose off-screen rows don't exist yet. Segmented controls and pickers report `items`.
 
 ## P2: events, custom actions, sources
 - **Events**:
@@ -115,7 +117,7 @@ The HTTP side stays the JSON contract above. By default the MCP server makes it 
 - **Ids**: see "Stable refs" above. The ref→object table holds views weakly and SwiftUI AX proxies strongly, because only the AX system retains them; the table is rebuilt on every walk. `/act` always re-walks before resolving.
 - **SwiftUI annotations** are stored as accessibility custom content. SwiftUI's AX nodes implement `accessibilityCustomContent` without formally conforming to `AXCustomContentProvider`, so they're read through the selector.
 - **Back button**: `UIAccessibilityBackButtonElement` refuses `accessibilityActivate()`, so the bridge pops the visible navigation controller instead.
-- **Main Thread Checker**: launched with `libMainThreadChecker.dylib` injected (confirmed loaded with `lsof`). With the hooks installed, the full `test/features.mjs` suite (38 checks, including real HID taps) ran with **0 warnings**.
+- **Main Thread Checker**: launched with `libMainThreadChecker.dylib` injected (confirmed loaded with `lsof`). With the hooks installed, the full `test/features.mjs` suite (38 checks at the time, including real HID taps) ran with **0 warnings**.
 
 ## Benchmark: bridge vs sim-use 0.16.1 vs screenshots
 

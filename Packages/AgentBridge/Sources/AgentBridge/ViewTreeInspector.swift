@@ -39,6 +39,7 @@ final class ViewTreeInspector {
         let frame: CGRect
         var extra: [String: Any] = [:]
         var prefix: String?
+        var inBar = false
     }
     private var raws: [Raw] = []
     private var visited = Set<ObjectIdentifier>()
@@ -48,6 +49,9 @@ final class ViewTreeInspector {
     private var suppressLabels = 0           // >0 inside a cell whose texts were folded into the cell node
     private var confirmStack: [String] = []  // agentConfirm inherited from ancestor views
     private var options = Options()
+    private var barFrames: [CGRect] = []         // navigation/tab/tool bars: content under them is hidden
+    private var barDepth = 0
+    private var lastFrames: [String: CGRect] = [:]
 
     func object(for ref: String) -> NSObject? { viewTable.object(forKey: ref as NSString) ?? axTable[ref] }
 
@@ -72,9 +76,14 @@ final class ViewTreeInspector {
     func collect(_ options: Options = Options()) -> [[String: Any]] {
         self.options = options
         raws = []; visited = []; leaves = []; axFrames = []; suppressLabels = 0; confirmStack = []
+        barFrames = []; barDepth = 0
 
         let windows = Self.visibleWindows()
         screenBounds = windows.first?.screen.bounds ?? UIScreen.main.bounds
+        // The status bar area: content scrolled under it can't be tapped either.
+        if let top = windows.last?.safeAreaInsets.top, top > 0 {
+            barFrames.append(CGRect(x: screenBounds.minX, y: screenBounds.minY, width: screenBounds.width, height: top))
+        }
         for window in windows {
             // When something is presented modally, the content underneath is not reachable by the user.
             if let modal = Self.topmostPresented(in: window) {
@@ -84,8 +93,12 @@ final class ViewTreeInspector {
             }
         }
 
+        // Content scrolled under a (translucent) bar can't be tapped by the user; leave it out.
+        let visible = raws.filter { r in
+            r.inBar || r.type == "scroll" || !barFrames.contains { $0.contains(CGPoint(x: r.frame.midX, y: r.frame.midY)) }
+        }
         // Reading order: top-to-bottom, then left-to-right.
-        let ordered = raws.enumerated().sorted { a, b in
+        let ordered = visible.enumerated().sorted { a, b in
             let pa = a.element.frame.origin, pb = b.element.frame.origin
             if abs(pa.y - pb.y) > 4 { return pa.y < pb.y }
             if pa.x != pb.x { return pa.x < pb.x }
@@ -99,18 +112,52 @@ final class ViewTreeInspector {
         var usedRefs = Set<String>()
         var nodes: [[String: Any]] = []
 
+        // Pass 1: refs known by key (identifier, or type + label + occurrence).
+        var keys: [String] = []
+        var refs: [String?] = []
         for raw in ordered {
             let ident = Self.accessibilityIdentifier(of: raw.obj) ?? ""
             let base = ident.isEmpty ? "\(raw.type)|\(raw.label)" : "#\(ident)"
             let occ = occurrences[base, default: 0]
             occurrences[base] = occ + 1
             let key = "\(base)|\(occ)"
-            var ref = refByKey[key] ?? ""
-            if ref.isEmpty || usedRefs.contains(ref) {
-                ref = newRef(ident: ident, occ: occ, prefix: raw.prefix ?? Self.prefixes[raw.type] ?? raw.type, used: usedRefs)
-                remember(key: key, ref: ref)
+            keys.append(key)
+            if let ref = refByKey[key], !usedRefs.contains(ref) { usedRefs.insert(ref); refs.append(ref) } else { refs.append(nil) }
+        }
+        // Pass 2: a node whose label changed in place ("Rating: 0" -> "Rating: 4") keeps the ref of the node
+        // it replaced: same type, same position, same label once numbers are ignored. Skipped on bulk churn
+        // (scrolling), where a different row can land in the same spot.
+        let unmatched = refs.indices.filter { refs[$0] == nil }
+        let vanished = lastOrder.filter { !usedRefs.contains($0) }
+        if unmatched.count <= 4, !vanished.isEmpty {
+            for i in unmatched {
+                let raw = ordered[i]
+                guard Self.accessibilityIdentifier(of: raw.obj) == nil else { continue }
+                let shape = Self.numberless(raw.label)
+                if let ref = vanished.first(where: { ref in
+                    guard !usedRefs.contains(ref), let old = lastNodes[ref], let f = lastFrames[ref],
+                          old["type"] as? String == raw.type,
+                          Self.numberless(old["label"] as? String ?? "") == shape else { return false }
+                    return abs(f.minY - raw.frame.minY) < 3 && abs(f.height - raw.frame.height) < 3
+                        && (abs(f.minX - raw.frame.minX) < 3 || abs(f.midX - raw.frame.midX) < 3)
+                }) {
+                    refs[i] = ref
+                    usedRefs.insert(ref)
+                    remember(key: keys[i], ref: ref)
+                }
             }
-            usedRefs.insert(ref)
+        }
+        var frames: [String: CGRect] = [:]
+        for (i, raw) in ordered.enumerated() {
+            var ref = refs[i] ?? ""
+            if ref.isEmpty {
+                let ident = Self.accessibilityIdentifier(of: raw.obj) ?? ""
+                let occ = Int(keys[i].split(separator: "|").last ?? "0") ?? 0
+                ref = newRef(ident: ident, occ: occ, prefix: raw.prefix ?? Self.prefixes[raw.type] ?? raw.type, used: usedRefs)
+                remember(key: keys[i], ref: ref)
+                usedRefs.insert(ref)
+            }
+            frames[ref] = raw.frame
             if let v = raw.obj as? UIView { newView.setObject(v, forKey: ref as NSString) } else { newAX[ref] = raw.obj }
 
             var node: [String: Any] = ["id": ref, "type": raw.type, "label": raw.label]
@@ -143,7 +190,13 @@ final class ViewTreeInspector {
         lastNodes = Dictionary(nodes.map { ($0["id"] as! String, $0) }, uniquingKeysWith: { a, _ in a })
         lastOrder = nodes.map { $0["id"] as! String }
         lastScreen = screen
+        lastFrames = frames
         return nodes
+    }
+
+    /// "Rating: 4" -> "Rating: #", so labels that only differ in numbers compare equal.
+    static func numberless(_ s: String) -> String {
+        s.replacingOccurrences(of: "[0-9]+([.,][0-9]+)*", with: "#", options: .regularExpression)
     }
 
     private func newRef(ident: String, occ: Int, prefix: String, used: Set<String>) -> String {
@@ -301,6 +354,16 @@ final class ViewTreeInspector {
             let frame = view.convert(view.bounds, to: nil)
             if !frame.intersects(screenBounds) { return }
         }
+        let isBar = view is UINavigationBar || view is UITabBar || view is UIToolbar
+        if isBar {
+            // A top bar hides everything from the screen edge down (status bar included); a bottom bar, down to the edge.
+            let f = view.convert(view.bounds, to: nil)
+            barFrames.append(f.midY < screenBounds.midY
+                ? CGRect(x: f.minX, y: screenBounds.minY, width: f.width, height: f.maxY - screenBounds.minY)
+                : CGRect(x: f.minX, y: f.minY, width: f.width, height: screenBounds.maxY - f.minY))
+            barDepth += 1
+        }
+        defer { if isBar { barDepth -= 1 } }
         let pushedConfirm = view.agentConfirm != nil
         if let c = view.agentConfirm { confirmStack.append(c) }
         defer { if pushedConfirm { confirmStack.removeLast() } }
@@ -509,7 +572,7 @@ final class ViewTreeInspector {
             if let handler = Self.handler(of: obj) { extra["handler"] = handler }
         }
         raws.append(Raw(obj: obj, type: type, label: label, value: shownValue, enabled: enabled,
-                        actions: actions, frame: frame, extra: extra, prefix: prefix))
+                        actions: actions, frame: frame, extra: extra, prefix: prefix, inBar: barDepth > 0))
     }
 
     private static let prefixes = ["button": "btn", "textField": "input", "textView": "input", "switch": "switch",
