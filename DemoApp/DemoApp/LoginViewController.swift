@@ -16,6 +16,7 @@ final class LoginViewController: UIViewController {
         title = "Login"
         view.backgroundColor = .systemBackground
         navigationItem.rightBarButtonItem = UIBarButtonItem(title: "Settings", style: .plain, target: self, action: #selector(openSettings))
+        navigationItem.leftBarButtonItem = UIBarButtonItem(title: "Debug", style: .plain, target: self, action: #selector(openDebug))
 
         email.placeholder = "Email"
         email.accessibilityIdentifier = "email_input"
@@ -60,7 +61,12 @@ final class LoginViewController: UIViewController {
     }
 
     @objc private func login() {
-        guard let e = email.text, e.contains("@"), (password.text ?? "").count >= 4 else {
+        let mock = DebugSettings.shared.mock(for: "login")
+        if mock == .failure {
+            errorLabel.text = "Server error (mocked)"
+            return
+        }
+        guard let e = email.text, e.contains("@"), mock == .success || (password.text ?? "").count >= 4 else {
             errorLabel.text = "Invalid email or password"
             return
         }
@@ -70,6 +76,10 @@ final class LoginViewController: UIViewController {
         let home = UIHostingController(rootView: HomeView(email: e))
         home.title = "Home"
         navigationController?.pushViewController(home, animated: true)
+    }
+
+    @objc private func openDebug() {
+        navigationController?.pushViewController(DebugMenuViewController(style: .insetGrouped), animated: true)
     }
 
     @objc private func openSettings() {

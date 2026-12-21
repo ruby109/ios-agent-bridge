@@ -1,13 +1,13 @@
 #!/usr/bin/env node
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer, type RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 
 const BASE = process.env.AGENT_BRIDGE_URL ?? "http://127.0.0.1:8765";
 /** "text" (default): compact lines + diffs after actions. "json": raw bridge JSON, exactly as the HTTP contract. */
 const FORMAT = process.env.AGENT_BRIDGE_FORMAT === "json" ? "json" : "text";
-const NOT_RUNNING = "未检测到运行中的 iOS Simulator AgentBridge，请确认 Debug App 已启动 " +
-  `(no AgentBridge reachable at ${BASE}; is the Debug app running in the Simulator?)`;
+const NOT_RUNNING = "未检测到运行中的 iOS Simulator AgentBridge，请确认 Debug App 已启动并在前台 " +
+  `(no AgentBridge reachable at ${BASE}; is the Debug app running, and in the foreground, in the Simulator?)`;
 
 type Node = {
   id: string; type: string; label: string; value?: string; isEnabled?: boolean; actions?: string[];
@@ -16,11 +16,15 @@ type Node = {
 };
 type BridgeEvent = { seq: number; source: string; kind: string; ref?: string; type?: string; label?: string;
   key?: string; value?: unknown; previous?: unknown };
-type Snapshot = { screen: string; nodes: Node[]; exposed?: Record<string, unknown> };
+type Snapshot = { screen: string; nodes: Node[]; exposed?: Record<string, unknown>; instanceId?: string };
+type AppTool = { name: string; description: string; inputSchema: Record<string, unknown>; readOnly: boolean };
+type ToolsListing = { instanceId: string; bundleId: string; tools: AppTool[] };
+type CallResult = { ok: boolean; result?: unknown; error?: string; code?: string; instanceId?: string };
 type ActResult = { ok: boolean; error: string | null; snapshot: Snapshot };
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
 
 class BridgeDown extends Error {}
+class BridgeTimeout extends Error {}
 
 async function bridge<T>(path: string, body?: unknown, timeoutMs = 15_000): Promise<T> {
   let res: Response;
@@ -34,6 +38,7 @@ async function bridge<T>(path: string, body?: unknown, timeoutMs = 15_000): Prom
   } catch (err) {
     const code = (err as { cause?: { code?: string } }).cause?.code;
     if (code === "ECONNREFUSED" || code === "ECONNRESET" || code === "EHOSTUNREACH") throw new BridgeDown(NOT_RUNNING);
+    if ((err as Error).name === "TimeoutError") throw new BridgeTimeout(`AgentBridge did not answer ${path} within ${timeoutMs / 1000}s`);
     throw new Error(`AgentBridge request failed: ${String(err)}`);
   }
   const text = await res.text();
@@ -103,7 +108,7 @@ async function run(fn: () => Promise<string | { text: string; isError: boolean }
   catch (err) { return { content: [{ type: "text", text: (err as Error).message }], isError: true }; }
 }
 
-const server = new McpServer({ name: "ios-bridge", version: "0.3.0" });
+const server = new McpServer({ name: "ios-bridge", version: "0.4.0" });
 
 server.registerTool("ios_snapshot", {
   description: "Current iOS Simulator screen as one line per node: `id type \"label\" =value [actions]`. " +
@@ -116,6 +121,7 @@ server.registerTool("ios_snapshot", {
 }, ({ sources }) => run(async () => {
   const s = await bridge<Snapshot>(sources ? "/snapshot?sources=1" : "/snapshot");
   last = s;
+  await observeInstance(s.instanceId);
   return FORMAT === "json" ? JSON.stringify(s) : renderFull(s);
 }));
 
@@ -206,13 +212,96 @@ server.registerTool("ios_act", {
     let targetId: string;
     try { targetId = await resolveTarget(st); }
     catch (e) { log.push(`step ${i + 1} failed: ${(e as Error).message}`); break; }
-    result = await bridge<ActResult>("/act", { targetId, action: st.action, value: st.value ?? null }, 330_000);
+    result = await bridge<ActResult & { code?: string; instanceId?: string }>(
+      "/act", { targetId, action: st.action, value: st.value ?? null, instanceId }, 330_000);
+    if ((result as { code?: string }).code === "stale_instance") {
+      log.push(`step ${i + 1}: ${result.error} Take ios_snapshot first.`);
+      await observeInstance((result as { instanceId?: string }).instanceId);
+      result = undefined;
+      break;
+    }
     if (!result.ok) { log.push(`step ${i + 1} (${st.action} ${targetId}) failed: ${result.error}`); break; }
   }
-  if (!result) result = { ok: false, error: log.join("; "), snapshot: await bridge<Snapshot>("/snapshot") };
+  if (!result) {
+    result = { ok: false, error: log.join("; "), snapshot: await bridge<Snapshot>("/snapshot") };
+    await observeInstance(result.snapshot.instanceId);
+  }
   if (FORMAT === "json") return JSON.stringify(log.length ? { ...result, ok: false, error: log.join("; ") } : result);
   const head = log.length ? `ERROR ${log.join("; ")}` : steps.length > 1 ? `ok (${steps.length} steps)` : "ok";
   return { text: `${head}\n${renderAfterAction(result.snapshot)}`, isError: log.length > 0 };
 }));
 
+// ---------- app tools ----------
+// The app registers its own debug tools (AgentBridge.registerTool). Each becomes an MCP tool named
+// app_<name> with the app's JSON Schema. Calls carry the instance id this server last saw, so a call
+// made before an app restart is refused by the app instead of being applied to the new run.
+
+let instanceId: string | undefined;
+const appTools = new Map<string, { handle: RegisteredTool; spec: string }>();
+const APP_PREFIX = "app_";
+const TOOL_TIMEOUT_MS = Number(process.env.AGENT_BRIDGE_TOOL_TIMEOUT_MS ?? 30_000);
+
+async function observeInstance(seen: string | undefined) {
+  if (seen && seen !== instanceId) await syncAppTools().catch(() => {});
+}
+
+/** Pull the app's tool list and (re)register app_* tools. Returns the listing. */
+async function syncAppTools(): Promise<ToolsListing> {
+  const listing = await bridge<ToolsListing>("/tools");
+  instanceId = listing.instanceId;
+  const seen = new Set<string>();
+  for (const t of listing.tools) {
+    const name = APP_PREFIX + t.name;
+    seen.add(name);
+    const spec = JSON.stringify(t);
+    const existing = appTools.get(name);
+    if (existing?.spec === spec) continue;
+    existing?.handle.remove();
+    const handle = server.registerTool(name, {
+      description: `${t.description}${t.readOnly ? "" : " (Debug setting in the app. Changes app state; refused while the app is backgrounded or the person has the matching debug screen open.)"}`,
+      inputSchema: z.fromJSONSchema(t.inputSchema as Parameters<typeof z.fromJSONSchema>[0]) as z.ZodObject,
+      annotations: { readOnlyHint: t.readOnly, openWorldHint: false },
+    }, (args) => run(() => callAppTool(t.name, args as Record<string, unknown>)));
+    appTools.set(name, { handle, spec });
+  }
+  for (const [name, { handle }] of appTools) if (!seen.has(name)) { handle.remove(); appTools.delete(name); }
+  return listing;
+}
+
+async function callAppTool(name: string, args: Record<string, unknown>): Promise<string | { text: string; isError: boolean }> {
+  if (!instanceId) await syncAppTools();
+  let r: CallResult;
+  try {
+    r = await bridge<CallResult>("/tools/call", { name, arguments: args, instanceId }, TOOL_TIMEOUT_MS);
+  } catch (e) {
+    if (e instanceof BridgeTimeout) return { isError: true, text:
+      `${name} timed out after ${TOOL_TIMEOUT_MS / 1000}s. It may or may not have taken effect: ` +
+      "read the current state (a read-only app_* tool, or ios_snapshot) before retrying." };
+    throw e;
+  }
+  if (r.code === "stale_instance") {
+    await syncAppTools().catch(() => {});
+    return { isError: true, text: `Not applied: ${r.error}` };
+  }
+  if (!r.ok) return { isError: true, text: `${r.code ? `[${r.code}] ` : ""}${r.error}` };
+  return r.result === undefined || r.result === null ? "ok" : JSON.stringify(r.result);
+}
+
+server.registerTool("ios_app_tools", {
+  description: "List the app's own debug tools (location, API mocks, flags…) and the current app run. " +
+    "They are normally available directly as app_* tools; call this if they are missing (e.g. the app was " +
+    "launched after this server) or to run one by name. Use them to set up test conditions; do the flow itself with ios_act.",
+  inputSchema: {
+    name: z.string().optional().describe("run this app tool instead of listing"),
+    arguments: z.record(z.string(), z.unknown()).optional().describe("arguments for `name`"),
+  },
+}, ({ name, arguments: args }) => run(async () => {
+  if (name) return callAppTool(name, args ?? {});
+  const l = await syncAppTools();
+  const head = `app ${l.bundleId}, instance ${l.instanceId}`;
+  if (!l.tools.length) return `${head}\n(no app tools registered)`;
+  return [head, ...l.tools.map((t) => `${APP_PREFIX}${t.name}${t.readOnly ? " (read-only)" : ""}: ${t.description}\n  args: ${JSON.stringify(t.inputSchema.properties ?? {})}`)].join("\n");
+}));
+
+await syncAppTools().catch(() => {});   // app not running yet: ios_app_tools picks them up later
 await server.connect(new StdioServerTransport());

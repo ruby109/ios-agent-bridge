@@ -8,9 +8,9 @@ Agent ──MCP stdio──▶ tools/ios-bridge-mcp ──HTTP──▶ 127.0.0.
 
 | Path | What |
 |---|---|
-| `Packages/AgentBridge/` | Swift package. `BridgeServer` (NWListener HTTP/1.1), `ViewTreeInspector`, `ActionExecutor`, `Permissions`, `Events`, `Annotations`, `AgentExposable`, `AutoStart`, `AgentBridge` (entry + routing) |
+| `Packages/AgentBridge/` | Swift package. `BridgeServer` (NWListener HTTP/1.1), `ViewTreeInspector`, `ActionExecutor`, `Permissions`, `Events`, `Annotations`, `AgentExposable`, `AgentTools`, `AutoStart`, `AgentBridge` (entry + routing) |
 | `Packages/AgentBridge/Injection/` | C constructor linked only into the injectable dylib |
-| `tools/ios-bridge-mcp/` | MCP server (`ios_snapshot`, `ios_query`, `ios_act`, `ios_events`). Tests: `test/smoke.mjs`, `test/features.mjs` |
+| `tools/ios-bridge-mcp/` | MCP server (`ios_snapshot`, `ios_query`, `ios_act`, `ios_events`, `ios_app_tools`, plus one `app_*` tool per app tool). Tests: `test/smoke.mjs`, `test/features.mjs`, `test/tools.mjs` |
 | `DemoApp/` | Test app (xcodegen). UIKit login, then a SwiftUI List home with an alert, swipe actions and annotations, then a UIKit settings table with a segmented control, picker, gesture view and swipe-to-delete. `DemoAppPlain` is the same app without the package. |
 | `bench/` | Token/capability benchmark against sim-use and screenshots |
 | `scripts/` | `run-demo.sh` (build and launch DemoApp), `build-dylib.sh`, `inject.sh <bundle-id>` |
@@ -38,6 +38,7 @@ cd tools/ios-bridge-mcp && npm install && npm run build
 claude mcp add ios-bridge -- node "$PWD/dist/index.js"
 node test/smoke.mjs                            # MCP stdio end-to-end test (app on the Login screen)
 node test/features.mjs                         # P1/P2 feature suite: 42 checks, uses sim-use for real "person" taps
+SIM_UDID=<udid> node test/tools.mjs            # app tools: 41 checks; backgrounds and relaunches the app, run it last
 ```
 
 ### B: Injection, with no source changes
@@ -56,6 +57,10 @@ The app doesn't need to know about the bridge. It can still opt into SwiftUI ann
 - `POST /query {id?, labelContains?, type?, within?, offPage?}` → `{nodes, container?, more?}`.
 - `POST /act {targetId, action, value}` → `{ok, error, snapshot}`, returned after the UI settles: 150 ms plus however long a push/present transition is still running, up to 1.2 s. Calls are serialized.
 - `GET /events?since=<seq>&wait=<s>` → `{events, last}`. Long-polls for up to 60 s.
+- `GET /tools` → `{instanceId, bundleId, tools:[{name, description, inputSchema, readOnly}]}`.
+- `POST /tools/call {name, arguments, instanceId}` → `{ok, result | error, code?, instanceId}`. See "App tools".
+- `GET /health` → `{ok, instanceId, bundleId, foreground}`. `/snapshot` also carries `instanceId`.
+- Errors carry a `code`: `bad_request`, `bad_arguments`, `unknown_tool`, `stale_instance` (409), `locked` (409), `background` (409), `failed`, `forbidden` (403).
 
 Actions:
 - Built-in: `tap`, `setText`, `clear`, `toggle`, `setValue` (slider), `select` (segmented or picker; value is an index or a title), `increment`/`decrement` (adjustable), `scrollDown`/`scrollUp`, `scrollTo` (lists; value is an item index or a label).
@@ -85,6 +90,45 @@ Node types: `button textField textView switch slider segmented picker cell text 
   - Snapshots are cut at 100 nodes.
   - `query {within: <list id or label>}` returns only the nodes inside that list, plus its `totalItems` from the data source.
   - `scrollTo` jumps to an index, or pages from the top until a row with that label appears (exact match first, then substring), so it works on SwiftUI lists whose off-screen rows don't exist yet. Segmented controls and pickers report `items`.
+
+## App tools: debug settings as typed tools
+The UI path (`/act`) is for the flow under test. Test *conditions* — a location override, an API mock, a feature flag — are what a tester sets in the debug menu, and walking that menu through the UI is slow and brittle. The app registers those settings as tools instead. Keep them to debug settings; business actions stay on the UI, where they run the way a person would.
+
+```swift
+#if DEBUG
+AgentBridge.shared.registerTool(
+    "set_debug_location",
+    description: "Override the device location. enabled=false clears it.",
+    parameters: [
+        .boolean("enabled", "true to override, false to clear", required: true),
+        .number("latitude", "required when enabled", min: -90, max: 90),
+        .number("longitude", "required when enabled", min: -180, max: 180),
+    ]
+) { args in
+    if args.bool("enabled") == true {
+        DebugSettings.shared.applyLocation(.init(latitude: try args.require("latitude"), longitude: try args.require("longitude")))
+    } else {
+        DebugSettings.shared.clearLocation()
+    }
+    return DebugSettings.shared.state["location"]!   // return what is now in effect
+}
+AgentBridge.shared.registerTool("get_debug_state", description: "…", readOnly: true) { _ in DebugSettings.shared.state }
+#endif
+```
+
+Call the same methods the debug menu calls, so there is one implementation. The demo's version is in `DemoApp/DemoApp/DebugMenu.swift`.
+
+- **Schema**: parameters are `.string`, `.number`/`.integer` (with `min`/`max`), `.boolean` and `.oneOf([...])`. One definition gives the JSON Schema the agent sees (`additionalProperties: false`) and the checks the bridge runs before the handler: unknown keys, missing required arguments, types (a number is not a boolean), ranges and enums. All problems are reported at once. Cross-field rules (latitude only when enabled) go in the handler: throw `AgentToolError("…")` or use `args.require`.
+- **Instance id**: `AgentBridge.shared.instanceId` changes on every launch. Write tools must send the id the caller last saw. If the app has restarted since, the call is refused with `stale_instance` and the new id, and nothing is applied. `/act` checks it too when it is sent. It identifies a run; it is not a credential. Read-only tools don't need it.
+- **Locks**: `lockTools(reason, tools:)` returns a lock. While it's alive, those write tools are refused with `locked`. The demo's debug menu holds one while it is open, so the agent can't change settings under the person. Read-only tools still work.
+- **Foreground only**: the bridge closes its port when the app enters the background and reopens it on return. iOS suspends a backgrounded app, so without this requests would hang; now they fail at once. Write calls and `/act` also check the app state when they run. A handler that awaits before writing can call `ensureWritable(name)` to re-check the lock and the app state.
+- **Serialized** with `/act`, and logged as `agent` `tool` events in `/events`.
+- **MCP**: each app tool becomes `app_<name>` with the app's schema and a `readOnlyHint`. The server pins the instance it last saw, from `/tools` or a snapshot. After a restart, the first write call comes back as "Not applied: the app restarted…"; the server then re-pins and re-registers the tools (`tools/list_changed`). On a timeout, the call says the result is unknown and to read the state before retrying. If the app was launched after the MCP server, `ios_app_tools` lists the tools, registers them, and can run one by name.
+
+## Safety of the HTTP port
+- Bound to `127.0.0.1` only, and open only while the app is in the foreground.
+- Requests with an `Origin` header are refused (403), so a page in a browser can't drive the app. Requests whose `Host` isn't `127.0.0.1`, `localhost` or `[::1]` are refused too (DNS rebinding). Add names to `AgentBridge.shared.allowedHosts` before `start()` if a forwarding proxy needs them.
+- No authentication: any process on the Mac can connect. The bridge is DEBUG-only and Simulator-oriented for that reason.
 
 ## P2: events, custom actions, sources
 - **Events**:

@@ -11,6 +11,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         #if DEBUG && !NO_AGENT_BRIDGE
         AgentBridge.shared.start(port: 8765)
         AgentBridge.shared.expose("session", Session.shared)
+        DebugTools.register()
         #endif
         return true
     }
