@@ -33,9 +33,12 @@ public final class AgentBridge {
 
     /// - Parameter hooks: install UIApplication sendEvent/sendAction hooks so person interactions
     ///   show up in `/events`. Disable if they clash with other swizzling in your app.
-    public func start(port: UInt16 = 8765, hooks: Bool = true) {
+    /// - Parameter inAppWebAuth: replace ASWebAuthenticationSession's system sheet with an in-app web view
+    ///   that the bridge can drive (see `InAppAuthSession`).
+    public func start(port: UInt16 = 8765, hooks: Bool = true, inAppWebAuth: Bool = false) {
         guard server == nil, lifecycleObservers.isEmpty else { return }
         self.port = port
+        if inAppWebAuth { InAppAuthSession.install() }
         Self.enableAccessibilityRuntime()
         listen()
         // Foreground only: a backgrounded app is suspended by iOS and would leave requests hanging.
@@ -163,6 +166,7 @@ public final class AgentBridge {
             events.record(source: "agent", kind: "tool", label: name, value: args,
                           previous: result.1["ok"] as? Bool == true ? nil : result.1["error"])
             await ActionExecutor.settle()
+            await inspector.readWebPages()
             events.observe(source: "agent")
             return result
         }
@@ -194,12 +198,15 @@ public final class AgentBridge {
 
         switch (method, path) {
         case ("GET", "/snapshot"), ("POST", "/snapshot"):
+            await inspector.readWebPages()
+            await events.lookForChanges()
             var s = inspector.snapshot(options)
             s["instanceId"] = instanceId
+            s["eventSeq"] = events.seq
             return (200, s)
 
         case ("GET", "/tools"):
-            return (200, ["instanceId": instanceId, "bundleId": Bundle.main.bundleIdentifier ?? "",
+            return (200, ["instanceId": instanceId, "bundleId": Bundle.main.bundleIdentifier ?? "", "eventSeq": events.seq,
                           "tools": tools.listing])
 
         case ("POST", "/tools/call"):
@@ -208,6 +215,7 @@ public final class AgentBridge {
 
         case ("POST", "/query"), ("GET", "/query"):
             guard let q = json else { return (400, ["error": "body must be a JSON object"]) }
+            await inspector.readWebPages()
             let r = inspector.query(id: q["id"] as? String, type: q["type"] as? String,
                                     labelContains: q["labelContains"] as? String, within: q["within"] as? String,
                                     includeOffPage: q["offPage"] as? Bool ?? false)
@@ -226,7 +234,10 @@ public final class AgentBridge {
         case ("GET", "/events"):
             let since = Int(param("since") ?? "") ?? 0
             let wait = TimeInterval(param("wait") ?? "") ?? 0
-            return (200, await events.events(since: since, wait: wait))
+            return (200, await events.events(since: since, wait: wait, seen: Int(param("seen") ?? "") ?? since))
+
+        case ("GET", "/html"):
+            return (200, ["pages": await WebContent.html()])
 
         case ("GET", "/health"):
             return (200, ["ok": true, "instanceId": instanceId, "bundleId": Bundle.main.bundleIdentifier ?? "",
@@ -252,6 +263,7 @@ public final class AgentBridge {
 
     private func act(targetId: String, action: String, value: Any?) async -> [String: Any] {
         // Anything the person did before this call is theirs, not the agent's.
+        await inspector.readWebPages(settle: false)
         events.observe(source: "person")
         events.agentActing = true
         defer { events.agentActing = false }
@@ -272,15 +284,17 @@ public final class AgentBridge {
                     if action == "scrollTo", let sv = target as? UIScrollView, let label = value as? String, Int(label) == nil {
                         try await scrollTo(label: label, in: sv, ref: targetId)
                     } else {
-                        try ActionExecutor.perform(action, on: target, value: value)
+                        try await ActionExecutor.perform(action, on: target, value: value)
                     }
                 } catch let e { error = "\(e)" }
             }
         }
         await ActionExecutor.settle()
+        await inspector.readWebPages()
         events.observe(source: "agent")
         var out: [String: Any] = ["ok": error == nil, "snapshot": inspector.snapshot()]
         out["error"] = error ?? NSNull()
+        out["eventSeq"] = events.seq
         return out
     }
 
@@ -325,7 +339,8 @@ public final class AgentBridge {
         let type = node["type"] as? String ?? "node"
         let label = node["label"] as? String ?? ""
         let actions = node["actions"] as? [String] ?? []
-        if !actions.contains(action) {
+        // `submit` works on any field of a web form; listing it on each one would only cost tokens.
+        if !actions.contains(action), !(action == "submit" && target is WebElement) {
             let takes = actions.isEmpty ? "it takes no actions" : "it takes: \(actions.joined(separator: ", "))"
             return .failure("\(type) \(ref) “\(label)” has no action '\(action)'; \(takes).")
         }

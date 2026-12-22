@@ -8,7 +8,7 @@ for path in sorted(glob.glob(os.path.join(os.path.dirname(__file__), "results", 
     u = res.get("usage", {})
     tool_calls, tool_result_chars, images = 0, 0, 0
     for e in events:
-        msg = e.get("message", {})
+        msg = e.get("message") if isinstance(e.get("message"), dict) else {}   # some system events carry a plain string
         for c in msg.get("content", []) if isinstance(msg.get("content"), list) else []:
             if c.get("type") == "tool_use": tool_calls += 1
             if c.get("type") == "tool_result":

@@ -8,6 +8,7 @@ import UIKit
 /// Environment (pass with `SIMCTL_CHILD_` prefix through simctl):
 ///   AGENT_BRIDGE_PORT=8765      listening port
 ///   AGENT_BRIDGE_DISABLE=1      load but don't start
+///   AGENT_BRIDGE_IN_APP_WEB_AUTH=1   show ASWebAuthenticationSession pages in an in-app web view
 @_cdecl("agentbridge_autostart")
 public func agentbridge_autostart() {
     let env = ProcessInfo.processInfo.environment
@@ -19,7 +20,7 @@ public func agentbridge_autostart() {
     ) { _ in
         MainActor.assumeIsolated {
             print("[AgentBridge] injected into \(Bundle.main.bundleIdentifier ?? "?")")
-            AgentBridge.shared.start(port: port)
+            AgentBridge.shared.start(port: port, inAppWebAuth: env["AGENT_BRIDGE_IN_APP_WEB_AUTH"] == "1")
         }
     }
 }

@@ -9,7 +9,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         #if DEBUG && !NO_AGENT_BRIDGE
-        AgentBridge.shared.start(port: 8765)
+        AgentBridge.shared.start(port: 8765, inAppWebAuth: ProcessInfo.processInfo.arguments.contains("-session"))
         AgentBridge.shared.expose("session", Session.shared)
         DebugTools.register()
         #endif
@@ -29,7 +29,9 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
         guard let ws = scene as? UIWindowScene else { return }
         let window = UIWindow(windowScene: ws)
-        window.rootViewController = UINavigationController(rootViewController: LoginViewController())
+        let args = ProcessInfo.processInfo.arguments
+        let root = args.contains("-web") ? WebLoginViewController() : args.contains("-session") ? AuthSessionViewController() : LoginViewController()
+        window.rootViewController = UINavigationController(rootViewController: root)
         window.makeKeyAndVisible()
         self.window = window
     }

@@ -47,6 +47,7 @@ final class LoginViewController: UIViewController {
 
         let forgot = UIButton(type: .system)
         forgot.setTitle("Forgot password?", for: .normal)
+        forgot.addTarget(self, action: #selector(sendReset), for: .touchUpInside)
 
         let stack = UIStackView(arrangedSubviews: [email, password, code, rememberRow, loginButton, errorLabel, forgot])
         stack.axis = .vertical
@@ -76,6 +77,11 @@ final class LoginViewController: UIViewController {
         let home = UIHostingController(rootView: HomeView(email: e))
         home.title = "Home"
         navigationController?.pushViewController(home, animated: true)
+    }
+
+    /// Answers late, like a request would: nobody is touching the screen when it changes.
+    @objc private func sendReset() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.errorLabel.text = "Reset link sent" }
     }
 
     @objc private func openDebug() {

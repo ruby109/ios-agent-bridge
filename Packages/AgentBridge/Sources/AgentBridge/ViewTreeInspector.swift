@@ -1,5 +1,6 @@
 #if DEBUG
 import UIKit
+import WebKit
 
 /// Walks the visible window hierarchy and produces a flat list of semantic nodes.
 ///
@@ -52,10 +53,15 @@ final class ViewTreeInspector {
     private var barFrames: [CGRect] = []         // navigation/tab/tool bars: content under them is hidden
     private var barDepth = 0
     private var lastFrames: [String: CGRect] = [:]
+    private var webPages: [ObjectIdentifier: WebPage] = [:]
 
     func object(for ref: String) -> NSObject? { viewTable.object(forKey: ref as NSString) ?? axTable[ref] }
 
     // MARK: - Snapshot
+
+    /// Pages answer asynchronously, so they are read ahead of the walk. That keeps `collect` synchronous: two
+    /// requests can't interleave inside it, and every caller (events, query, act) sees the same web nodes.
+    func readWebPages(settle: Bool = true) async { webPages = await WebContent.readVisiblePages(settle: settle) }
 
     func snapshot(_ options: Options = Options()) -> [String: Any] {
         var nodes = collect(options)
@@ -77,6 +83,11 @@ final class ViewTreeInspector {
         self.options = options
         raws = []; visited = []; leaves = []; axFrames = []; suppressLabels = 0; confirmStack = []
         barFrames = []; barDepth = 0
+
+        // WebKit puts a Previous/Next/Done bar above the keyboard; its "Next" would shadow the page's own button.
+        for web in WebContent.visibleWebViews() {
+            for content in web.scrollView.subviews { if let bar = content.inputAccessoryView { visited.insert(ObjectIdentifier(bar)) } }
+        }
 
         let windows = Self.visibleWindows()
         screenBounds = windows.first?.screen.bounds ?? UIScreen.main.bounds
@@ -271,7 +282,7 @@ final class ViewTreeInspector {
 
     private func resolveContainer(_ key: String, nodes: [[String: Any]]) -> (String, NSObject)? {
         if let obj = object(for: key) { return (key, obj) }
-        let containerTypes: Set<String> = ["scroll", "cell", "segmented", "picker"]
+        let containerTypes: Set<String> = ["scroll", "cell", "segmented", "picker", "webview"]
         let k = key.lowercased()
         for n in nodes where containerTypes.contains(n["type"] as? String ?? "") {
             if (n["label"] as? String ?? "").lowercased() == k, let ref = n["id"] as? String, let obj = object(for: ref) {
@@ -390,6 +401,9 @@ final class ViewTreeInspector {
     /// Returns true when the view was emitted as a leaf node.
     private func emitKnownView(_ view: UIView) -> Bool {
         switch view {
+        case let web as WKWebView:
+            emitWebPage(web)
+            return true
         case let tf as UITextField:
             let secret = tf.isSecureTextEntry || tf.textContentType.map { Self.secretContentTypes.contains($0) } == true
             emit(view, type: "textField", label: tf.accessibilityLabel ?? tf.placeholder ?? "",
@@ -478,6 +492,30 @@ final class ViewTreeInspector {
         }
     }
 
+    private func emitWebPage(_ web: WKWebView) {
+        let page = webPages[ObjectIdentifier(web)] ?? .unavailable
+        let state = !page.isAvailable ? "not responding" : web.isLoading ? "\(page.location) (loading)" : page.location
+        emit(web, type: "webview", label: page.title, value: state, enabled: nil, actions: [], prefix: "web")
+
+        let scroll = web.scrollView
+        if scroll.contentSize.height > scroll.bounds.height + 1 || scroll.contentSize.width > scroll.bounds.width + 1 {
+            emit(scroll, type: "scroll", label: "", value: nil, enabled: nil, actions: ["scrollDown", "scrollUp"], prefix: "scroll")
+        }
+        let origin = web.convert(web.bounds.origin, to: nil)
+        let inset = scroll.adjustedContentInset
+        for n in page.nodes {
+            guard let type = n["type"] as? String, let r = n["rect"] as? [Double], r.count == 4 else { continue }
+            let zoom = scroll.zoomScale
+            let frame = CGRect(x: origin.x + inset.left + r[0] * zoom, y: origin.y + inset.top + r[1] * zoom,
+                               width: r[2] * zoom, height: r[3] * zoom)
+            let el = WebElement(webView: web, document: page.document, key: n["key"] as? Int ?? 0, frame: frame)
+            el.accessibilityIdentifier = n["id"] as? String
+            emit(el, type: type, label: n["label"] as? String ?? "", value: n["value"] as? String,
+                 enabled: n["enabled"] as? Bool, actions: n["actions"] as? [String] ?? [],
+                 extra: (n["items"] as? [String]).map { ["items": $0] } ?? [:])
+        }
+    }
+
     private func emitCell(_ cell: UIView, texts: [String]) {
         // First text names the row; the rest (subtitle, detail) is state, so refs survive state changes.
         // (With the AX runtime on, UIKit reports "" rather than nil for unset cell label/value.)
@@ -557,7 +595,7 @@ final class ViewTreeInspector {
                 let center = CGPoint(x: frame.midX, y: frame.midY)
                 if axFrames.contains(where: { $0.type == type && $0.frame.contains(center) }) { return }
             }
-        } else {
+        } else if !(obj is WebElement) {
             axFrames.append((type, frame))
         }
 
@@ -688,6 +726,7 @@ final class ViewTreeInspector {
 
     static func accessibilityIdentifier(of obj: NSObject) -> String? {
         if let v = obj as? UIView { return v.accessibilityIdentifier }
+        if let el = obj as? WebElement { return el.accessibilityIdentifier }
         let sel = NSSelectorFromString("accessibilityIdentifier")
         guard obj.responds(to: sel) else { return nil }
         return obj.value(forKey: "accessibilityIdentifier") as? String

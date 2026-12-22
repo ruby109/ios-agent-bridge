@@ -8,7 +8,11 @@ struct ActionError: Error, CustomStringConvertible {
 
 @MainActor
 enum ActionExecutor {
-    static func perform(_ action: String, on target: NSObject, value: Any?) throws {
+    static func perform(_ action: String, on target: NSObject, value: Any?) async throws {
+        if let el = target as? WebElement {
+            try await WebContent.perform(action, on: el, value: string(value))
+            return
+        }
         if try performCustom(action, on: target, value: value) { return }
         switch (action, target) {
         case ("setText", let tf as UITextField): try setText(tf, string(value))
@@ -185,6 +189,13 @@ enum ActionExecutor {
             if NSStringFromClass(type(of: target)).contains("BackButton"),
                let nav = ViewTreeInspector.topViewController()?.navigationController, nav.viewControllers.count > 1 {
                 nav.popViewController(animated: true)
+                return
+            }
+            // So do UIAlertController's buttons. The private method dismisses the alert and runs the action's handler, like a touch.
+            let dismiss = NSSelectorFromString("_dismissWithAction:")
+            if let alert = ViewTreeInspector.topViewController() as? UIAlertController, alert.responds(to: dismiss),
+               let action = alert.actions.first(where: { $0.isEnabled && $0.title == target.accessibilityLabel }) {
+                alert.perform(dismiss, with: action)
                 return
             }
             throw ActionError("element did not accept activation")

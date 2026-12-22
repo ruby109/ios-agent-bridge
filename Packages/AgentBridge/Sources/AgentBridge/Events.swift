@@ -2,21 +2,25 @@
 import UIKit
 import ObjectiveC
 
-/// Change log of what happened on screen, from the person at the Simulator and from the agent.
+/// Change log of what happened on screen: from the person at the Simulator, the agent, and the app itself.
 ///
 /// Sources of truth:
 ///  - `UIApplication.sendEvent` / `sendAction` hooks (touches, presses, target-action) and text
 ///    notifications schedule a debounced re-snapshot; the diff becomes `person` events.
 ///  - `/act` diffs before/after and records `agent` events.
+///  - What changes without input (a load finishing) is an `app` event. Nothing announces those, so they are
+///    found by looking: before each step, on each snapshot, and repeatedly while someone waits for events.
 /// Served by `GET /events?since=<seq>&wait=<s>` and `AgentBridge.shared.subscribe { }`.
 @MainActor
 final class EventHub {
     private(set) var seq = 0
     private var log: [[String: Any]] = []
-    private var waiters: [CheckedContinuation<Void, Never>] = []
     private var subscribers: [UUID: ([String: Any]) -> Void] = [:]
     private var baseline: (screen: String, nodes: [String: [String: Any]], order: [String])?
     private var pendingObserve: DispatchWorkItem?
+    /// The person did something since the last observation, so what changed is their doing.
+    private var personActed = false
+    private var touching = false
     /// True while /act runs, so the actions it triggers aren't attributed to the person.
     var agentActing = false
     private weak var inspector: ViewTreeInspector?
@@ -48,8 +52,6 @@ final class EventHub {
         log.append(e)
         if log.count > 500 { log.removeFirst(log.count - 500) }
         subscribers.values.forEach { $0(e) }
-        let w = waiters; waiters = []
-        w.forEach { $0.resume() }
     }
 
     func subscribe(_ handler: @escaping ([String: Any]) -> Void) -> () -> Void {
@@ -58,19 +60,20 @@ final class EventHub {
         return { [weak self] in MainActor.assumeIsolated { _ = self?.subscribers.removeValue(forKey: id) } }
     }
 
-    /// Events after `since`; waits up to `wait` seconds for the first one.
-    func events(since: Int, wait: TimeInterval) async -> [String: Any] {
-        if wait > 0, !log.contains(where: { ($0["seq"] as? Int ?? 0) > since }) {
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                waiters.append(cont)
-                // Timeout: wake every waiter (each re-checks the log and may return empty; clients re-poll).
-                DispatchQueue.main.asyncAfter(deadline: .now() + min(wait, 60)) {
-                    MainActor.assumeIsolated {
-                        let w = self.waiters; self.waiters = []
-                        w.forEach { $0.resume() }
-                    }
-                }
+    /// Events after `since`. Waits up to `wait` seconds for one after `seen`, the last event the caller already
+    /// knows the outcome of, then until the screen stops changing (2 s at most).
+    func events(since: Int, wait: TimeInterval, seen: Int) async -> [String: Any] {
+        let deadline = Date().addingTimeInterval(min(wait, 60))
+        var firstChange: Date?
+        while wait > 0, Date() < deadline {
+            let before = seq
+            await lookForChanges()
+            if seq > seen {
+                let first = firstChange ?? Date()
+                firstChange = first
+                if seq == before || Date().timeIntervalSince(first) > 2 { break }
             }
+            try? await Task.sleep(nanoseconds: 300_000_000)
         }
         let events = log.filter { ($0["seq"] as? Int ?? 0) > since }
         return ["events": events, "last": seq]
@@ -81,16 +84,33 @@ final class EventHub {
     /// Called from hooks on any person interaction; re-snapshots once things calm down.
     func personActivity() {
         guard !agentActing else { return }
+        personActed = true
         pendingObserve?.cancel()
-        let work = DispatchWorkItem { MainActor.assumeIsolated { self.observe(source: "person") } }
+        let work = DispatchWorkItem {
+            Task { @MainActor in
+                await self.inspector?.readWebPages(settle: false)
+                if !self.agentActing { self.observe(source: "person") }
+            }
+        }
         pendingObserve = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
     }
 
+    /// Records what changed by itself. Leaves the screen alone while the person or the agent is in the middle of something.
+    func lookForChanges() async {
+        guard !agentActing, !touching, pendingObserve == nil else { return }
+        await inspector?.readWebPages(settle: false)
+        if !agentActing, !touching, pendingObserve == nil { observe(source: "person") }
+    }
+
     /// Snapshot, diff against the last observation, and record what changed.
+    /// `person` means "not the agent": it is recorded as `app` when the person hasn't touched anything.
     func observe(source: String) {
         guard let inspector else { return }
+        let source = source == "person" && !personActed ? "app" : source
+        personActed = false
         pendingObserve?.cancel()
+        pendingObserve = nil
         let nodes = inspector.collect()
         let screen = inspector.lastScreen
         let byRef = Dictionary(nodes.map { ($0["id"] as! String, $0) }, uniquingKeysWith: { a, _ in a })
@@ -150,6 +170,7 @@ final class EventHub {
     fileprivate func sawEvent(_ event: UIEvent) {
         switch event.type {
         case .touches:
+            touching = event.allTouches?.contains { $0.phase != .ended && $0.phase != .cancelled } ?? false
             if event.allTouches?.contains(where: { $0.phase == .ended }) == true { personActivity() }
         case .presses:
             personActivity()

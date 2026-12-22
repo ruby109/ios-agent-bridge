@@ -60,6 +60,16 @@ check("agent toggle is reported as an agent change",
   ev.events.some((e) => e.source === "agent" && e.kind === "change" && e.ref === sw.id), JSON.stringify(ev.events));
 last = ev.last;
 
+console.log("Events: waiting for the app");
+const timed = async (p) => { const t = Date.now(); const r = await get(p); return { ...r, ms: Date.now() - t }; };
+const reset = await act((await byLabel("Forgot password?")).id, "tap");
+ev = await timed(`/events?since=${last}&seen=${reset.eventSeq}&wait=20`);
+check("wait ends when the app changes the screen by itself", ev.ms < 5000 && ev.events.some((e) => e.label === "Reset link sent"), `${ev.ms} ms`);
+check("that change is attributed to the app", ev.events.find((e) => e.label === "Reset link sent")?.source === "app", JSON.stringify(ev.events));
+ev = await timed(`/events?since=0&seen=${ev.last}&wait=2`);
+check("events already seen don't end a wait", ev.ms >= 1900 && ev.events.length > 0, `${ev.ms} ms`);
+last = ev.last;
+
 console.log("Home (SwiftUI)");
 await act("email_input", "setText", "t@e.com");
 await act("password_input", "setText", "secret");
